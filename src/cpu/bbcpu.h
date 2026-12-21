@@ -49,6 +49,11 @@ void bbcpu_recomp_load(uint64_t image_base);
 /* Code at [address, address + size) is rewritten while the game runs: the recompiled library
  * leaves the functions holding it to the translator. Set before bbcpu_recomp_load. */
 void bbcpu_recomp_exclude(uint64_t address, size_t size);
+/* Code at [address, address + size) (1 to 16 bytes) may be live-patched while keeping the function
+ * recompiled: `orig` holds its original bytes so bbcpu_recomp_hash still matches the generated
+ * code. Honoured only for sites the library's bb_recomp_live_sites manifest lists; any other site
+ * is excluded as by bbcpu_recomp_exclude. Set before bbcpu_recomp_load: later calls are ignored. */
+void bbcpu_recomp_allow_patch(uint64_t address, const void *orig, size_t size);
 /* How many game functions the recompiled library replaced (0: none loaded). */
 size_t bbcpu_recomp_functions(void);
 /* Like bbcpu_call on a new guest stack [stack, stack + size) (thread entry, game entry). */
@@ -118,6 +123,7 @@ static inline int bbcpu_enabled(void) { return 0; }
 static inline int bbcpu_is_guest(uintptr_t address) { (void)address; return 0; }
 static inline void bbcpu_add_guest_code(uintptr_t start, size_t size) { (void)start; (void)size; }
 static inline void bbcpu_recomp_exclude(uint64_t address, size_t size) { (void)address; (void)size; }
+static inline void bbcpu_recomp_allow_patch(uint64_t address, const void *orig, size_t size) { (void)address; (void)orig; (void)size; }
 static inline void bbcpu_invalidate(uintptr_t address, size_t size) { (void)address; (void)size; }
 static inline uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     (void)fn; (void)count; (void)args; return 0;

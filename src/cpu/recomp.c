@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -27,12 +28,16 @@ uint64_t bbcpu_recomp_calls;
 
 static uint64_t slot_of(uint64_t address) { return (address * 0x9e3779b97f4a7c15ull) >> table_shift; }
 
-RcFn bbcpu_recomp_at(uint64_t address) {
+static inline __attribute__((always_inline)) RcFn lookup_recomp(uint64_t address) {
     if (!table) return NULL;
     for (uint64_t i = slot_of(address);; i = (i + 1) & table_mask) {
         if (table[i].address == address) return table[i].fn;
         if (!table[i].address) return NULL;
     }
+}
+
+RcFn bbcpu_recomp_at(uint64_t address) {
+    return lookup_recomp(address);
 }
 
 static void reserve(size_t count) {
@@ -58,6 +63,117 @@ int bbcpu_is_tcb_load(const BbInsn *in) {
            s->base == 0xff && s->index == 0xff && ((s->segment == 1 && s->disp == 0) || s->segment == 2);
 }
 
+#define ALLOWED_PATCH_MAX 128
+typedef struct { uint64_t address; size_t size; uint8_t orig[16]; int active; } AllowedPatch;
+static AllowedPatch allowed_patches[ALLOWED_PATCH_MAX];
+static int allowed_patch_count;
+static uint64_t allowed_min = UINT64_MAX, allowed_max;
+
+static void allowed_recompute_bounds(void) {
+    allowed_min = UINT64_MAX;
+    allowed_max = 0;
+    for (int i = 0; i < allowed_patch_count; ++i) {
+        if (!allowed_patches[i].active) continue;
+        const uint64_t lo = allowed_patches[i].address;
+        const uint64_t hi = lo + allowed_patches[i].size;
+        if (lo < allowed_min) allowed_min = lo;
+        if (hi > allowed_max) allowed_max = hi;
+    }
+}
+
+/* Set by bbcpu_recomp_load: later registrations no longer reach the load-time hashes. */
+static int recomp_loaded;
+
+void bbcpu_recomp_allow_patch(uint64_t address, const void *orig, size_t size) {
+    if (recomp_loaded) {
+        fprintf(stderr, "Recompiled: live patch site %#" PRIx64 " registered after the library was loaded; "
+                        "ignored\n", address);
+        return;
+    }
+    if (!size || size > 16) {
+        fprintf(stderr, "Recompiled: live patch site %#" PRIx64 " has %zu bytes (1 to 16 allowed); its "
+                        "functions will run translated\n", address, size);
+        bbcpu_recomp_exclude(address, size ? size : 1);
+        return;
+    }
+    for (int i = 0; i < allowed_patch_count; ++i) {
+        if (allowed_patches[i].address == address) {
+            allowed_patches[i].size = size;
+            memcpy(allowed_patches[i].orig, orig, size);
+            allowed_patches[i].active = 1;
+            allowed_recompute_bounds();
+            return;
+        }
+    }
+    if (allowed_patch_count == ALLOWED_PATCH_MAX) {
+        fprintf(stderr, "Recompiled: more than %d live patch sites; %#" PRIx64 " and its functions will run "
+                        "translated\n", ALLOWED_PATCH_MAX, address);
+        bbcpu_recomp_exclude(address, size);
+        return;
+    }
+    allowed_patches[allowed_patch_count].address = address;
+    allowed_patches[allowed_patch_count].size = size;
+    memcpy(allowed_patches[allowed_patch_count].orig, orig, size);
+    allowed_patches[allowed_patch_count].active = 1;
+    ++allowed_patch_count;
+    allowed_recompute_bounds();
+}
+
+static inline uint8_t orig_byte(uint64_t addr) {
+    if (addr < allowed_min || addr >= allowed_max) return *(const uint8_t *)(uintptr_t)addr;
+    for (int i = 0; i < allowed_patch_count; ++i) {
+        const AllowedPatch *p = &allowed_patches[i];
+        if (p->active && addr >= p->address && addr < p->address + p->size) return p->orig[addr - p->address];
+    }
+    return *(const uint8_t *)(uintptr_t)addr;
+}
+
+/* A live patch site is honoured only when the library lists it in its bb_recomp_live_sites
+ * manifest (image offset << 8 | size, zero-terminated): only then does the generated code read
+ * those bytes live. Every other site is excluded, so the functions holding it run translated and
+ * follow later patches, whatever bytes are in place at load. */
+static void unsupported_site(AllowedPatch *p) {
+    p->active = 0;
+    bbcpu_recomp_exclude(p->address, p->size);
+}
+
+static void verify_allowed_patches(void *library, uint64_t image_base) {
+    if (!allowed_patch_count) return;
+    const uint64_t *manifest = (const uint64_t *)dlsym(library, "bb_recomp_live_sites");
+    if (!manifest) {
+        fprintf(stderr, "Recompiled: library has no bb_recomp_live_sites manifest; the functions holding "
+                        "%d registered live patch sites will run translated\n", allowed_patch_count);
+        for (int i = 0; i < allowed_patch_count; ++i) unsupported_site(&allowed_patches[i]);
+        allowed_recompute_bounds();
+        return;
+    }
+    int missing = 0;
+    for (int i = 0; i < allowed_patch_count; ++i) {
+        AllowedPatch *p = &allowed_patches[i];
+        if (p->address < image_base) {
+            fprintf(stderr, "Recompiled: live patch site %#" PRIx64 " is below the image base; its functions "
+                            "will run translated\n", p->address);
+            unsupported_site(p);
+            continue;
+        }
+        const uint64_t off = p->address - image_base;
+        const uint64_t key = (off << 8) | (uint64_t)(p->size & 0xffu);
+        int found = 0;
+        for (size_t k = 0; manifest[k]; ++k) {
+            if (manifest[k] == key) { found = 1; break; }
+        }
+        if (found) continue;
+        if (!missing)
+            fprintf(stderr, "Recompiled: live patch site %#" PRIx64 " (%zu bytes) is not in the library "
+                            "manifest; its functions will run translated\n", off, p->size);
+        unsupported_site(p);
+        ++missing;
+    }
+    if (missing > 1)
+        fprintf(stderr, "Recompiled: %d registered live patch sites are not in the library manifest\n", missing);
+    allowed_recompute_bounds();
+}
+
 static uint64_t hash_more(uint64_t h, uint64_t start, uint64_t size) {
 #define MIX(byte) (h = (h ^ (uint8_t)(byte)) * 0x100000001b3ull)
     for (uint64_t at = start; at < start + size;) {
@@ -69,7 +185,7 @@ static uint64_t hash_more(uint64_t h, uint64_t start, uint64_t size) {
                 MIX(0xf5);
                 MIX(in->op[0].reg);
             } else {
-                for (int b = 0; b < in->length; ++b) MIX(((const uint8_t *)at)[b]);
+                for (int b = 0; b < in->length; ++b) MIX(orig_byte(at + (uint64_t)b));
             }
             at += in->length;
         }
@@ -317,7 +433,8 @@ static int call_native(BbCpu *cpu, uint64_t target) {
     return 1;
 }
 
-/* The rest of rc_call and rc_tail, out of line: their recompiled path then needs no stack frame. */
+/* The rest of rc_call and rc_tail, out of line: their recompiled path then needs no stack frame.
+ * Not cold: every host import the generator does not inline comes through here. */
 static __attribute__((noinline)) void call_other(BbCpu *cpu, uint64_t target, uint64_t next) {
     if (call_import(cpu, target) || call_native(cpu, target)) return;
     /* The translator (and natives, imports: bbcpu_run calls them). */
@@ -333,10 +450,10 @@ static __attribute__((noinline)) void tail_other(BbCpu *cpu) {
 }
 
 static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
-    const RcFn fn = bbcpu_recomp_at(target);
+    const RcFn fn = lookup_recomp(target);
     cpu->r[RSP] -= 8;
-    bb_store(cpu->r[RSP], 8, next);
-    if (!fn) {
+    bb_store(cpu->r[RSP], 8, next); /* the stack keeps x86 ordering (rc.h) */
+    if (__builtin_expect(!fn, 0)) {
         call_other(cpu, target, next);
         return;
     }
@@ -346,8 +463,8 @@ static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
 }
 
 static void rc_tail(BbCpu *cpu) {
-    const RcFn fn = bbcpu_recomp_at(cpu->rip);
-    if (!fn) {
+    const RcFn fn = lookup_recomp(cpu->rip);
+    if (__builtin_expect(!fn, 0)) {
         tail_other(cpu);
         return;
     }
@@ -482,15 +599,16 @@ static int in_set(const OffsetSet *set, uint64_t offset) {
 
 static size_t recomp_used;
 
-/* Code the runtime rewrites while the game runs (live switches): the functions that hold it stay
- * with the translator, whose blocks bbcpu_invalidate drops. */
-enum { MAX_EXCLUDED = 64 };
-static struct { uint64_t start, end; } excluded[MAX_EXCLUDED];
-static int excluded_count;
+/* Code the runtime rewrites while the game runs (live switches, and live patch sites the library
+ * does not read live): the functions that hold it stay with the translator, whose blocks
+ * bbcpu_invalidate drops. Grows as needed; filled before bbcpu_recomp_load. */
+static struct { uint64_t start, end; } *excluded;
+static int excluded_count, excluded_capacity;
 void bbcpu_recomp_exclude(uint64_t address, size_t size) {
-    if (excluded_count == MAX_EXCLUDED) {
-        fputs("Recompiled: too many excluded ranges\n", stderr);
-        abort();
+    if (excluded_count == excluded_capacity) {
+        excluded_capacity = excluded_capacity ? excluded_capacity * 2 : 64;
+        excluded = realloc(excluded, (size_t)excluded_capacity * sizeof(*excluded));
+        if (!excluded) abort();
     }
     excluded[excluded_count].start = address;
     excluded[excluded_count].end = address + size;
@@ -516,6 +634,8 @@ void bbcpu_recomp_load(uint64_t image_base) {
         fprintf(stderr, "Recompiled: %s: %s\n", path, dlerror());
         return;
     }
+    verify_allowed_patches(library, image_base);
+    recomp_loaded = 1;
     bbcpu_return_hook = return_hook;
     bbcpu_recomp_threads_filtered = getenv("BB_RECOMP_THREADS") || getenv("BB_RECOMP_NOT_THREADS");
     const int checked = no_direct() || bbcpu_recomp_threads_filtered;

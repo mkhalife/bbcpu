@@ -39,7 +39,11 @@ typedef struct {
 typedef void (*RcFn)(BbCpu *cpu);
 #endif
 /* A recompiled function: its image offset and size, and the hash of the code it was generated
- * from (bbcpu_recomp_hash): a function the game's patches changed is left to the translator.
+ * from (bbcpu_recomp_hash): a function the game's patches changed is left to the translator. The
+ * hash reads a registered live patch site (bbcpu_recomp_allow_patch) as its original bytes, so a
+ * function holding one stays recompiled; the library lists the sites it reads live in its
+ * zero-terminated `uint64_t bb_recomp_live_sites[]` (image offset << 8 | size), and a registered
+ * site it does not list is excluded instead.
  * `direct`: the slot the library's own calls of it go through, NULL until the program sets it to
  * `fn` (the functions it runs); empty, they go through RcApi.call. */
 typedef struct { uint64_t offset, size, hash; RcFn fn; RcFn *direct; } RcFunction;
@@ -77,26 +81,76 @@ static inline uint64_t rc_flags(int kind, uint64_t a, uint64_t b, uint64_t r, in
 }
 
 /* Condition code cc (0 o, 1 no, 2 b, 3 nb, 4 z, ... 15 nle) of the lazy state. */
-static inline int rc_cond(int cc, int kind, uint64_t a, uint64_t b, uint64_t r, int size, int saved_cf,
-                          uint64_t cpu_flags) {
-    const uint64_t f = rc_flags(kind, a, b, r, size, saved_cf, cpu_flags);
-    const int cf = !!(f & F_CF), zf = !!(f & F_ZF), sf = !!(f & F_SF), of = !!(f & F_OF), pf = !!(f & F_PF);
+static inline __attribute__((always_inline)) int rc_cond(int cc, int kind, uint64_t a, uint64_t b, uint64_t r,
+                                                         int size, int saved_cf, uint64_t cpu_flags) {
     int v;
+    if (kind == FK_CPU) {
+        switch (cc >> 1) {
+        case 0: v = !!(cpu_flags & F_OF); break;
+        case 1: v = !!(cpu_flags & F_CF); break;
+        case 2: v = !!(cpu_flags & F_ZF); break;
+        case 3: v = !!(cpu_flags & (F_CF | F_ZF)); break;
+        case 4: v = !!(cpu_flags & F_SF); break;
+        case 5: v = !!(cpu_flags & F_PF); break;
+        case 6: v = !!(cpu_flags & F_SF) != !!(cpu_flags & F_OF); break;
+        default: v = !!(cpu_flags & F_ZF) || (!!(cpu_flags & F_SF) != !!(cpu_flags & F_OF)); break;
+        }
+        return (cc & 1) ? !v : v;
+    }
+    const uint64_t m = rc_mask(size), sign = UINT64_C(1) << (size * 8 - 1);
+    r &= m;
     switch (cc >> 1) {
-    case 0: v = of; break;
-    case 1: v = cf; break;
-    case 2: v = zf; break;
-    case 3: v = cf || zf; break;
-    case 4: v = sf; break;
-    case 5: v = pf; break;
-    case 6: v = sf != of; break;
-    default: v = zf || sf != of; break;
+    case 2: v = (r == 0); break;
+    case 4: v = (r & sign) != 0; break;
+    case 5: v = !__builtin_parity((unsigned)(r & 0xff)); break;
+    case 1:
+        a &= m; b &= m;
+        v = kind == FK_SUB ? (a < b) : kind == FK_ADD ? (r < a) : kind == FK_LOGIC ? 0 : saved_cf;
+        break;
+    case 3:
+        a &= m; b &= m;
+        v = kind == FK_SUB ? (a <= b) : kind == FK_ADD ? (r < a || r == 0) : kind == FK_LOGIC ? (r == 0) : (saved_cf || r == 0);
+        break;
+    case 0:
+        a &= m; b &= m;
+        v = kind == FK_SUB ? (((a ^ b) & (a ^ r) & sign) != 0)
+          : kind == FK_ADD ? (((a ^ r) & (b ^ r) & sign) != 0)
+          : kind == FK_INC ? (r == sign)
+          : kind == FK_DEC ? (r == sign - 1) : 0;
+        break;
+    case 6:
+        if (kind == FK_SUB) { a &= m; b &= m; v = ((a ^ sign) < (b ^ sign)); }
+        else if (kind == FK_LOGIC) v = (r & sign) != 0;
+        else {
+            a &= m; b &= m;
+            const int sf = (r & sign) != 0;
+            const int of = kind == FK_ADD ? (((a ^ r) & (b ^ r) & sign) != 0)
+                         : kind == FK_INC ? (r == sign)
+                         : kind == FK_DEC ? (r == sign - 1) : 0;
+            v = sf != of;
+        }
+        break;
+    default:
+        if (kind == FK_SUB) { a &= m; b &= m; v = ((a ^ sign) <= (b ^ sign)); }
+        else if (kind == FK_LOGIC) v = (r == 0) || ((r & sign) != 0);
+        else {
+            a &= m; b &= m;
+            const int sf = (r & sign) != 0;
+            const int of = kind == FK_ADD ? (((a ^ r) & (b ^ r) & sign) != 0)
+                         : kind == FK_INC ? (r == sign)
+                         : kind == FK_DEC ? (r == sign - 1) : 0;
+            v = (r == 0) || (sf != of);
+        }
+        break;
     }
     return (cc & 1) ? !v : v;
 }
 
 /* Guest memory: x86 ordering between threads (bb_load/bb_store: acquire/release), or plain for
  * immutable .rodata (rc_ld_ro/rc_vld_ro) and relaxed non-sync functions (BB_RECOMP_TSO=sync).
+ * The stack keeps x86 ordering too, return addresses included (other threads read and write
+ * structures on it: a job reports into its creator's stack), except in the relaxed functions,
+ * whose frames the generator has checked do not escape.
  * On ARMv8.3+ (RCPC), ldapr enforces exact x86-TSO load-acquire without the stlr->ldar SC stall. */
 typedef uint16_t __attribute__((aligned(1))) rc_u16_u;
 typedef uint32_t __attribute__((aligned(1))) rc_u32_u;
@@ -116,6 +170,19 @@ static inline void rc_st_plain(uint64_t address, int size, uint64_t value) {
     case 4: *(volatile rc_u32_u *)(uintptr_t)address = (uint32_t)value; break;
     default: *(volatile rc_u64_u *)(uintptr_t)address = value; break;
     }
+}
+static inline int32_t rc_ld_disp32(uint64_t address) {
+    int32_t v;
+    memcpy(&v, (const void *)(uintptr_t)address, 4);
+    return v;
+}
+static inline BbVec rc_vld_live(uint64_t address, int size) {
+    BbVec v;
+    memset(&v, 0, sizeof(v));
+    if (size == 4) { v.d[0] = *(const volatile rc_u32_u *)(uintptr_t)address; return v; }
+    if (size == 8) { v.q[0] = *(const volatile rc_u64_u *)(uintptr_t)address; return v; }
+    memcpy(v.b, (const void *)(uintptr_t)address, (size_t)size);
+    return v;
 }
 static inline uint64_t rc_ld_ro(uint64_t address, int size) {
     switch (size) {

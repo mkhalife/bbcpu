@@ -54,7 +54,13 @@ executable. `src/recomp/rc.h` is that interface, and `BB_RECOMP_API_VERSION` cha
 does. A generator must be built against the same version as the library that loads its output.
 [bloodborne-recomp](https://github.com/bloodborne-native/bloodborne-recomp) is the generator for
 Bloodborne, and it checks the version when it builds. Functions the library does not hold, and
-those excluded with `bbcpu_recomp_exclude`, stay with the translator.
+those excluded with `bbcpu_recomp_exclude`, stay with the translator, as do functions whose code
+differs from what the library was generated from. `bbcpu_recomp_allow_patch` registers a small
+site (1 to 16 bytes) that the host rewrites while the guest runs: the hash then reads its original
+bytes, so the function stays recompiled and reads the site live. A site is honoured only when the
+library lists it in its `bb_recomp_live_sites` manifest (image offset shifted left 8, or'd with
+the size, zero-terminated); any other site, or every site when the library has no manifest, is
+excluded instead. Both calls are made before `bbcpu_recomp_load`.
 
 ## Reports
 
