@@ -95,12 +95,58 @@ static inline int rc_cond(int cc, int kind, uint64_t a, uint64_t b, uint64_t r, 
     return (cc & 1) ? !v : v;
 }
 
-/* Guest memory: x86 ordering between threads (bb_load/bb_store: acquire/release). The stack too:
- * other threads read and write structures on it (the game's jobs report into their creator's
- * stack), so plain accesses there let the compiler reorder or merge what another thread sees. */
-static inline uint64_t rc_ld(uint64_t address, int size) { return bb_load(address, size); }
+/* Guest memory: x86 ordering between threads (bb_load/bb_store: acquire/release), or plain for
+ * immutable .rodata (rc_ld_ro/rc_vld_ro) and relaxed non-sync functions (BB_RECOMP_TSO=sync).
+ * On ARMv8.3+ (RCPC), ldapr enforces exact x86-TSO load-acquire without the stlr->ldar SC stall. */
+typedef uint16_t __attribute__((aligned(1))) rc_u16_u;
+typedef uint32_t __attribute__((aligned(1))) rc_u32_u;
+typedef uint64_t __attribute__((aligned(1))) rc_u64_u;
+static inline uint64_t rc_ld_plain(uint64_t address, int size) {
+    switch (size) {
+    case 1: return *(const volatile uint8_t *)(uintptr_t)address;
+    case 2: return *(const volatile rc_u16_u *)(uintptr_t)address;
+    case 4: return *(const volatile rc_u32_u *)(uintptr_t)address;
+    default: return *(const volatile rc_u64_u *)(uintptr_t)address;
+    }
+}
+static inline void rc_st_plain(uint64_t address, int size, uint64_t value) {
+    switch (size) {
+    case 1: *(volatile uint8_t *)(uintptr_t)address = (uint8_t)value; break;
+    case 2: *(volatile rc_u16_u *)(uintptr_t)address = (uint16_t)value; break;
+    case 4: *(volatile rc_u32_u *)(uintptr_t)address = (uint32_t)value; break;
+    default: *(volatile rc_u64_u *)(uintptr_t)address = value; break;
+    }
+}
+static inline uint64_t rc_ld_ro(uint64_t address, int size) {
+    switch (size) {
+    case 1: return *(const uint8_t *)(uintptr_t)address;
+    case 2: { uint16_t v; memcpy(&v, (const void *)(uintptr_t)address, 2); return v; }
+    case 4: { uint32_t v; memcpy(&v, (const void *)(uintptr_t)address, 4); return v; }
+    default: { uint64_t v; memcpy(&v, (const void *)(uintptr_t)address, 8); return v; }
+    }
+}
+static inline uint64_t rc_ld_tso(uint64_t address, int size) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_RCPC)
+    if (!(address & (uint64_t)(size - 1))) {
+        uint64_t v;
+        switch (size) {
+        case 1: __asm__ volatile("ldaprb %w0, [%1]" : "=r"(v) : "r"(address) : "memory"); return (uint8_t)v;
+        case 2: __asm__ volatile("ldaprh %w0, [%1]" : "=r"(v) : "r"(address) : "memory"); return (uint16_t)v;
+        case 4: __asm__ volatile("ldapr %w0, [%1]"  : "=r"(v) : "r"(address) : "memory"); return (uint32_t)v;
+        default: __asm__ volatile("ldapr %0, [%1]"  : "=r"(v) : "r"(address) : "memory"); return v;
+        }
+    }
+    uint64_t v = 0;
+    memcpy(&v, (const void *)address, (size_t)size);
+    bb_fence_load();
+    return v;
+#else
+    return bb_load(address, size);
+#endif
+}
+static inline uint64_t rc_ld(uint64_t address, int size) { return rc_ld_tso(address, size); }
 static inline void rc_st(uint64_t address, int size, uint64_t value) { bb_store(address, size, value); }
-static inline uint64_t rc_lds(uint64_t address, int size) { return bb_load(address, size); }
+static inline uint64_t rc_lds(uint64_t address, int size) { return rc_ld_tso(address, size); }
 static inline void rc_sts(uint64_t address, int size, uint64_t value) { bb_store(address, size, value); }
 
 /* One atomic compare-and-exchange (lock prefixes; the interpreter's atomic_cas): *seen gets the
@@ -177,16 +223,61 @@ static inline uint64_t rc_shift_flags(uint64_t f, int kind, uint64_t a, unsigned
 
 /* Vector operands (the interpreter's vread/vwrite): memory loads and stores with x86 ordering;
  * a register destination gets `bytes`, VEX forms zeros above them. */
+static inline BbVec rc_vld_plain(uint64_t address, int size) {
+    BbVec v;
+    memset(&v, 0, sizeof(v));
+    memcpy(v.b, (const void *)address, (size_t)size);
+    return v;
+}
+static inline void rc_vst_plain(uint64_t address, int size, BbVec v) {
+    memcpy((void *)address, v.b, (size_t)size);
+}
+static inline BbVec rc_vld_ro(uint64_t address, int size) { return rc_vld_plain(address, size); }
 static inline BbVec rc_vld(uint64_t address, int size) {
     BbVec v;
     memset(&v, 0, sizeof(v));
+    if (size == 4) { v.d[0] = (uint32_t)rc_ld_tso(address, 4); return v; }
+    if (size == 8) { v.q[0] = rc_ld_tso(address, 8); return v; }
     memcpy(v.b, (const void *)address, (size_t)size);
     bb_fence_load();
     return v;
 }
 static inline void rc_vst(uint64_t address, int size, BbVec v) {
+    if (size == 4) { bb_store(address, 4, v.d[0]); return; }
+    if (size == 8) { bb_store(address, 8, v.q[0]); return; }
     bb_fence_store();
     memcpy((void *)address, v.b, (size_t)size);
+}
+static inline uint64_t rc_wcslen(uint64_t a) {
+    const rc_u16_u *p = (const rc_u16_u *)(uintptr_t)a, *e = p;
+    while (*e) ++e;
+    return (uint64_t)(e - p);
+}
+static inline int32_t rc_wmemcmp(uint64_t a, uint64_t b, uint64_t n) {
+    const rc_u16_u *x = (const rc_u16_u *)(uintptr_t)a, *y = (const rc_u16_u *)(uintptr_t)b;
+    for (uint64_t i = 0; i < n; ++i)
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+static inline int32_t rc_wcscmp(uint64_t a, uint64_t b) {
+    const rc_u16_u *x = (const rc_u16_u *)(uintptr_t)a, *y = (const rc_u16_u *)(uintptr_t)b;
+    for (; *x == *y; ++x, ++y)
+        if (!*x) return 0;
+    return *x < *y ? -1 : 1;
+}
+static inline uint64_t rc_wcschr(uint64_t a, uint32_t ch) {
+    const rc_u16_u *p = (const rc_u16_u *)(uintptr_t)a;
+    for (;; ++p) {
+        if (*p == (uint16_t)ch) return (uint64_t)(uintptr_t)p;
+        if (!*p) return 0;
+    }
+}
+static inline uint64_t rc_wcsrchr(uint64_t a, uint32_t ch) {
+    const rc_u16_u *p = (const rc_u16_u *)(uintptr_t)a, *found = NULL;
+    for (;; ++p) {
+        if (*p == (uint16_t)ch) found = p;
+        if (!*p) return (uint64_t)(uintptr_t)found;
+    }
 }
 static inline void rc_vset(BbVec *d, BbVec v, int bytes, int vex) {
     memcpy(d->b, v.b, (size_t)bytes);
