@@ -403,8 +403,15 @@ static int no_direct(void) {
     return value;
 }
 
-/* An import stub (jmp [rip+slot]) whose slot holds a host function (the runtime's libraries):
- * that function at once, with the return address on top of the guest stack, without the
+/* rc_call and rc_tail with BB_RECOMP_NODIRECT or a thread filter: bbcpu_recomp_load gives these
+ * to the library only then, so the calls of a normal run (11.5 million a second at the Sickroom
+ * lamp) check neither. */
+static int recomp_here(void) {
+    return !no_direct() && bbcpu_recomp_thread_ok();
+}
+
+/* An import stub (jmp [rip+slot]) whose slot holds a host function (the runtime's libraries) or a
+ * recompiled guest module function (libc.prx / libSceFios2.prx): invoke it directly without the
  * translator (a _setjmp and its dispatch loop). 1: done, cpu->rip is where it returned to. */
 static int call_import(BbCpu *cpu, uint64_t target) {
     if (!bbcpu_is_guest_code(target)) return 0;
@@ -413,7 +420,19 @@ static int call_import(BbCpu *cpu, uint64_t target) {
     int32_t disp;
     memcpy(&disp, code + 2, 4);
     const uint64_t host = bb_load(target + 6 + (uint64_t)(int64_t)disp, 8);
-    if (!host || bbcpu_is_guest_code(host)) return 0;
+    if (!host) return 0;
+    if (bbcpu_is_guest_code(host)) {
+        /* What bbcpu_step checks at the target first (probes, a recorded function, a native one)
+         * leaves it to the translator, which runs those. */
+        if (!recomp_here() || (bbcpu_record_armed && bbcpu_record_target(host))) return 0;
+        if ((bbcpu_probe_count && bbcpu_probe_at(host)) || (bbcpu_native_count && bbcpu_native_at(host))) return 0;
+        const RcFn fn = lookup_recomp(host);
+        if (!fn) return 0;
+        bbcpu_recomp_counted(cpu);
+        cpu->rip = host;
+        fn(cpu);
+        return 1;
+    }
     count_batched(&host_calls, &pending_host_calls);
     note_host_target(host);
     cpu->rip = host;
@@ -472,12 +491,6 @@ static void rc_tail(BbCpu *cpu) {
     fn(cpu);
 }
 
-/* rc_call and rc_tail with BB_RECOMP_NODIRECT or a thread filter: bbcpu_recomp_load gives these
- * to the library only then, so the calls of a normal run (11.5 million a second at the Sickroom
- * lamp) check neither. */
-static int recomp_here(void) {
-    return !no_direct() && bbcpu_recomp_thread_ok();
-}
 static void rc_call_checked(BbCpu *cpu, uint64_t target, uint64_t next) {
     if (recomp_here()) {
         rc_call(cpu, target, next);
