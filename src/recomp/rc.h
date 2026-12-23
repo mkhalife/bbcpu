@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define BB_RECOMP_API_VERSION 4u
+#define BB_RECOMP_API_VERSION 5u
 #define BB_RECOMP_INIT "bb_recomp_init"
 
 typedef struct {
@@ -33,6 +33,9 @@ typedef struct {
     /* Code generated with BB_RECOMP_TRACE=1 calls this before each instruction (its image
      * offset, the guest registers): tools/recomp/replay.c --lockstep. NULL elsewhere. */
     void (*trace)(uint64_t offset, const uint64_t r[16], const BbCpu *cpu);
+    /* Non-zero when address is host code (outside all guest code ranges), not a guest function or
+     * trap stub. */
+    int (*is_host)(uint64_t address);
 } RcApi;
 
 #ifndef BB_CPU_TRACE_H

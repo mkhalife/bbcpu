@@ -505,6 +505,10 @@ static void rc_tail_checked(BbCpu *cpu) {
     else tail_other(cpu);
 }
 
+static int rc_is_host(uint64_t address) {
+    return address != 0 && !bbcpu_is_guest_code(address);
+}
+
 static void rc_bail(BbCpu *cpu, uint64_t entry_rsp) {
     const uint64_t back = bb_load(entry_rsp, 8);
     run_translated(cpu, entry_rsp);
@@ -655,7 +659,7 @@ void bbcpu_recomp_load(uint64_t image_base) {
     static RcApi api;
     api = (RcApi){.version = BB_RECOMP_API_VERSION, .image_base = image_base, .step = rc_step,
                   .call = checked ? rc_call_checked : rc_call, .tail = checked ? rc_tail_checked : rc_tail,
-                  .bail = rc_bail};
+                  .bail = rc_bail, .is_host = rc_is_host};
     size_t count = 0;
     const RcFunction *functions = init(&api, &count);
     reserve(count);
