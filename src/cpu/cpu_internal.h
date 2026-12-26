@@ -167,7 +167,7 @@ void bbcpu_write(BbCpu *cpu, const BbInsn *in, const BbOp *op, uint64_t value);
 #endif
 static inline uint64_t bb_load(uint64_t address, int size) {
 #if defined(__aarch64__)
-    if (!(address & (uint64_t)(size - 1))) {
+    if (__builtin_expect(!(address & (uint64_t)(size - 1)), 1)) {
         switch (size) {
         case 1: return __atomic_load_n((const uint8_t *)address, __ATOMIC_ACQUIRE);
         case 2: return __atomic_load_n((const uint16_t *)address, __ATOMIC_ACQUIRE);
@@ -189,7 +189,7 @@ static inline uint64_t bb_load(uint64_t address, int size) {
 }
 static inline void bb_store(uint64_t address, int size, uint64_t value) {
 #if defined(__aarch64__)
-    if (!(address & (uint64_t)(size - 1))) {
+    if (__builtin_expect(!(address & (uint64_t)(size - 1)), 1)) {
         switch (size) {
         case 1: __atomic_store_n((uint8_t *)address, (uint8_t)value, __ATOMIC_RELEASE); return;
         case 2: __atomic_store_n((uint16_t *)address, (uint16_t)value, __ATOMIC_RELEASE); return;

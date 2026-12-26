@@ -195,24 +195,9 @@ static inline uint64_t rc_ld_ro(uint64_t address, int size) {
     default: { uint64_t v; memcpy(&v, (const void *)(uintptr_t)address, 8); return v; }
     }
 }
+/* bb_load: ldapr* with RCPC, else ldar*. */
 static inline uint64_t rc_ld_tso(uint64_t address, int size) {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_RCPC)
-    if (!(address & (uint64_t)(size - 1))) {
-        uint64_t v;
-        switch (size) {
-        case 1: __asm__ volatile("ldaprb %w0, [%1]" : "=r"(v) : "r"(address) : "memory"); return (uint8_t)v;
-        case 2: __asm__ volatile("ldaprh %w0, [%1]" : "=r"(v) : "r"(address) : "memory"); return (uint16_t)v;
-        case 4: __asm__ volatile("ldapr %w0, [%1]"  : "=r"(v) : "r"(address) : "memory"); return (uint32_t)v;
-        default: __asm__ volatile("ldapr %0, [%1]"  : "=r"(v) : "r"(address) : "memory"); return v;
-        }
-    }
-    uint64_t v = 0;
-    memcpy(&v, (const void *)address, (size_t)size);
-    bb_fence_load();
-    return v;
-#else
     return bb_load(address, size);
-#endif
 }
 static inline uint64_t rc_ld(uint64_t address, int size) { return rc_ld_tso(address, size); }
 static inline void rc_st(uint64_t address, int size, uint64_t value) { bb_store(address, size, value); }
