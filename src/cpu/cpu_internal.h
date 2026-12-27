@@ -5,6 +5,7 @@
 #include "bbcpu.h"
 #include <Zydis/Zydis.h>
 #include <setjmp.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -42,8 +43,13 @@ typedef struct BbWatch {
 void bbcpu_watch_dump(void);
 
 typedef struct BbCpu {
-    uint64_t r[16];
-    uint64_t rip;
+    union {
+        BbGuestRegs guest;
+        struct {
+            uint64_t r[16];
+            uint64_t rip;
+        };
+    };
     uint64_t flags;
     BbVec v[16];
     uint32_t mxcsr;
@@ -71,6 +77,10 @@ typedef struct BbCpu {
      * built before it read the fields above at the same offsets. */
     uint32_t recomp_pending;
 } BbCpu;
+_Static_assert(offsetof(BbCpu, guest) == 0 &&
+               offsetof(BbCpu, r) == offsetof(BbGuestRegs, r) &&
+               offsetof(BbCpu, rip) == offsetof(BbGuestRegs, rip),
+               "BbCpu prefix must match BbGuestRegs");
 
 /* Operand of a decoded instruction (compact copy of Zydis's). */
 enum { OP_NONE, OP_REG, OP_MEM, OP_IMM, OP_AGEN };

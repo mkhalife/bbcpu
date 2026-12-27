@@ -11,11 +11,24 @@
 extern "C" {
 #endif
 
+/* Guest registers passed to trap handlers and direct RcFn natives. */
+typedef struct {
+    uint64_t r[16]; /* rax rcx rdx rbx rsp rbp rsi rdi r8-r15 */
+    uint64_t rip;
+} BbGuestRegs;
+
 /* bbcpu is built on macOS (src/cpu, build.sh); elsewhere guest code runs natively. */
 #if defined(__APPLE__)
 #define BB_HAVE_BBCPU 1
 #endif
 #ifdef BB_HAVE_BBCPU
+
+typedef struct BbCpu BbCpu;
+/* Direct recompiled-ABI native function: receives guest state directly without the 528 B host
+ * argument bridge. Caller return address is at *(uint64_t *)r[4] (RSP); the function must pop
+ * it into rip before returning. */
+typedef void (*BbNativeRc)(BbCpu *cpu);
+static inline BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return (BbGuestRegs *)cpu; }
 
 /* Whether guest code runs through bbcpu (BB_CPU=interp in x86-64 builds; always on arm64). */
 int bbcpu_enabled(void);
@@ -30,6 +43,12 @@ void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][1
 /* Native versions of game functions (bloodborne-recomp's docs/RECOMPILATION.md): a call of guest `address` runs host
  * function `fn` (SysV arguments bridged, like a host import). Set before guest code runs. */
 void bbcpu_set_native(uint64_t address, const void *fn);
+/* Direct RcFn version of a native game function: populates the recompiled dispatch table and
+ * direct-call slots directly, skipping the SysV host-call bridge. Keep bbcpu_set_native registered
+ * for interpreter, JIT, and BB_RECOMP_NODIRECT=1 fallback. Set before bbcpu_recomp_load. */
+void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn);
+/* Thread-local batched increment for bbcpu_native_calls statistics. */
+void bbcpu_note_native_call(void);
 /* Probes (diagnostics): host function `fn` runs when guest code reaches `address`, with the
  * guest's registers (rax rcx rdx rbx rsp rbp rsi rdi r8-r15) and `tag`; the guest code then runs
  * as usual. Set before guest code runs. */
@@ -80,10 +99,6 @@ void bbcpu_invalidate(uintptr_t address, size_t size);
 /* int3 in guest code (hooks patched into the game): the handler gets the guest's registers as
  * the hardware would after the int3 (rip past it), may change them, and returns 1 if it handled
  * the trap. */
-typedef struct {
-    uint64_t r[16]; /* rax rcx rdx rbx rsp rbp rsi rdi r8-r15 */
-    uint64_t rip;
-} BbGuestRegs;
 /* Handlers are tried in the order they were set (at most four) until one handles the trap. */
 void bbcpu_set_trap_handler(int (*handler)(BbGuestRegs *regs));
 /* In a trap handler: the rest of the thread's guest state, readable and writable until the
@@ -119,9 +134,14 @@ uint64_t bbcpu_guest_return(uint64_t value);
 void bbcpu_report(void);
 
 #else
+typedef struct BbCpu BbCpu;
+typedef void (*BbNativeRc)(BbCpu *cpu);
+static inline BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return (BbGuestRegs *)cpu; }
 static inline int bbcpu_enabled(void) { return 0; }
 static inline int bbcpu_is_guest(uintptr_t address) { (void)address; return 0; }
 static inline void bbcpu_add_guest_code(uintptr_t start, size_t size) { (void)start; (void)size; }
+static inline void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn) { (void)address; (void)fn; }
+static inline void bbcpu_note_native_call(void) {}
 static inline void bbcpu_recomp_exclude(uint64_t address, size_t size) { (void)address; (void)size; }
 static inline void bbcpu_recomp_allow_patch(uint64_t address, const void *orig, size_t size) { (void)address; (void)orig; (void)size; }
 static inline void bbcpu_invalidate(uintptr_t address, size_t size) { (void)address; (void)size; }
@@ -139,7 +159,6 @@ static inline uint64_t bbcpu_guest_return(uint64_t value) { return value; }
 static inline int bbcpu_handle_alignment_fault(void *context) { (void)context; return 0; }
 static inline int bbcpu_describe_fault(void *context, char *out, size_t size) { (void)context; (void)out; (void)size; return 0; }
 #define BBCPU_TSC_HZ UINT64_C(1600000000)
-typedef struct { uint64_t r[16]; uint64_t rip; } BbGuestRegs;
 static inline int bbcpu_fault_guest_regs(void *context, BbGuestRegs *regs) { (void)context; (void)regs; return 0; }
 static inline void bbcpu_set_trap_handler(int (*handler)(BbGuestRegs *regs)) { (void)handler; }
 typedef struct { uint64_t *flags; uint32_t *mxcsr; uint8_t (*ymm)[32]; } BbTrapState;

@@ -64,6 +64,7 @@ void bbcpu_guard_return(BbCpu *cpu);
 
 /* Recompiled game functions (recomp.c, src/recomp/rc.h): the one at `address`, or NULL. */
 typedef void (*RcFn)(BbCpu *cpu);
+RcFn bbcpu_native_rc_at(uint64_t address);
 extern int bbcpu_recomp_count;
 extern uint64_t bbcpu_recomp_calls;
 /* Counts a call of a recompiled function: per thread (in its BbCpu, not TLS: a lookup per call),

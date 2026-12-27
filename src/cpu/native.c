@@ -7,24 +7,52 @@
 #include <stdlib.h>
 
 enum { BUCKETS = 4096 };
-typedef struct Native { uint64_t address; const void *fn; struct Native *next; } Native;
+typedef struct Native { uint64_t address; const void *fn; RcFn rc_fn; struct Native *next; } Native;
 static Native *buckets[BUCKETS];
 int bbcpu_native_count;
 uint64_t bbcpu_native_calls;
+static _Thread_local uint32_t pending_native_calls;
 
 static uint32_t bucket(uint64_t address) { return (uint32_t)((address * 0x9e3779b97f4a7c15ull) >> 52); }
 
-void bbcpu_set_native(uint64_t address, const void *fn) {
-    Native *n = malloc(sizeof(*n));
+static Native *find_or_add_native(uint64_t address) {
+    Native **head = &buckets[bucket(address)];
+    for (Native *n = *head; n; n = n->next) {
+        if (n->address == address) return n;
+    }
+    Native *n = calloc(1, sizeof(*n));
     if (!n) abort();
-    *n = (Native){address, fn, buckets[bucket(address)]};
-    buckets[bucket(address)] = n;
+    n->address = address;
+    n->next = *head;
+    *head = n;
     ++bbcpu_native_count;
+    return n;
+}
+
+void bbcpu_set_native(uint64_t address, const void *fn) {
+    find_or_add_native(address)->fn = fn;
+}
+
+void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn) {
+    find_or_add_native(address)->rc_fn = fn;
+}
+
+void bbcpu_note_native_call(void) {
+    if (++pending_native_calls == 256) {
+        __atomic_add_fetch(&bbcpu_native_calls, pending_native_calls, __ATOMIC_RELAXED);
+        pending_native_calls = 0;
+    }
 }
 
 const void *bbcpu_native_at(uint64_t address) {
     for (const Native *n = buckets[bucket(address)]; n; n = n->next)
         if (n->address == address) return n->fn;
+    return NULL;
+}
+
+RcFn bbcpu_native_rc_at(uint64_t address) {
+    for (const Native *n = buckets[bucket(address)]; n; n = n->next)
+        if (n->address == address) return n->rc_fn;
     return NULL;
 }
 

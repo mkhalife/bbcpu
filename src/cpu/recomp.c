@@ -446,7 +446,7 @@ static int call_native(BbCpu *cpu, uint64_t target) {
     if (!bbcpu_native_count || bbcpu_record_armed) return 0;
     const void *fn = bbcpu_native_at(target);
     if (!fn) return 0;
-    __atomic_add_fetch(&bbcpu_native_calls, 1, __ATOMIC_RELAXED);
+    bbcpu_note_native_call();
     cpu->rip = (uint64_t)(uintptr_t)fn;
     bbcpu_call_host_at_rip(cpu);
     return 1;
@@ -668,19 +668,30 @@ void bbcpu_recomp_load(uint64_t image_base) {
     size_t used = 0, changed = 0, kept = 0;
     for (size_t i = 0; i < count; ++i) {
         if (in_set(&off, functions[i].offset) || (only.given && !in_set(&only, functions[i].offset))) continue;
-        if (is_excluded(image_base + functions[i].offset, functions[i].size)) {
+        const uint64_t addr = image_base + functions[i].offset;
+        const RcFn nrc = (bbcpu_native_count && !bbcpu_record_armed &&
+                          !(bbcpu_probe_count && bbcpu_probe_at(addr)))
+                             ? bbcpu_native_rc_at(addr)
+                             : NULL;
+        if (nrc) {
+            add(addr, nrc);
+            if (functions[i].direct && !no_direct()) *functions[i].direct = nrc;
+            ++used;
+            continue;
+        }
+        if (is_excluded(addr, functions[i].size)) {
             ++kept;
             continue;
         }
         RcFn fn = functions[i].fn;
-        if (bbcpu_recomp_hash(image_base + functions[i].offset, functions[i].size) != functions[i].hash) {
-            fn = hooked_entry(image_base + functions[i].offset, functions[i].size, functions[i].hash, fn);
+        if (bbcpu_recomp_hash(addr, functions[i].size) != functions[i].hash) {
+            fn = hooked_entry(addr, functions[i].size, functions[i].hash, fn);
             if (!fn) {
                 ++changed; /* patched since (game patches, hooks elsewhere): the translator runs it */
                 continue;
             }
         }
-        add(image_base + functions[i].offset, fn);
+        add(addr, fn);
         if (functions[i].direct && !no_direct()) *functions[i].direct = fn;
         ++used;
     }

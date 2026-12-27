@@ -933,7 +933,7 @@ uint64_t bbcpu_step(BbCpu *cpu, const BbInsn *in) {
     if (__builtin_expect(bbcpu_native_count, 0) && !(bbcpu_record_armed && bbcpu_record_target(cpu->rip))) {
         const void *fn = bbcpu_native_at(cpu->rip);
         if (fn) {
-            __atomic_add_fetch(&bbcpu_native_calls, 1, __ATOMIC_RELAXED);
+            bbcpu_note_native_call();
             call_host(cpu, (uint64_t)(uintptr_t)fn, cpu->r[RSP] + 8);
             return pop(cpu);
         }
@@ -969,7 +969,7 @@ uint64_t bbcpu_step_insn(BbCpu *cpu, const BbInsn *in) {
 }
 
 void bbcpu_call_native(BbCpu *cpu, const void *fn) {
-    __atomic_add_fetch(&bbcpu_native_calls, 1, __ATOMIC_RELAXED);
+    bbcpu_note_native_call();
     call_host(cpu, (uint64_t)(uintptr_t)fn, cpu->r[RSP]); /* a call: no return address pushed */
 }
 
