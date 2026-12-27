@@ -150,10 +150,12 @@ static inline __attribute__((always_inline)) int rc_cond(int cc, int kind, uint6
 }
 
 /* Guest memory: x86 ordering between threads (bb_load/bb_store: acquire/release), or plain for
- * immutable .rodata (rc_ld_ro/rc_vld_ro) and relaxed non-sync functions (BB_RECOMP_TSO=sync).
+ * immutable .rodata (rc_ld_ro/rc_vld_ro), BB_RECOMP_TSO=stack relaxations (private frame slots,
+ * callee-save areas, unconditional direct return addresses, and read-only GLOB_DAT GOT slots),
+ * and relaxed non-sync functions (BB_RECOMP_TSO=sync).
  * The stack keeps x86 ordering too, return addresses included (other threads read and write
- * structures on it: a job reports into its creator's stack), except in the relaxed functions,
- * whose frames the generator has checked do not escape.
+ * structures on it: a job reports into its creator's stack), except for the sites and frames the
+ * generator has checked do not escape.
  * On ARMv8.3+ (RCPC), ldapr enforces exact x86-TSO load-acquire without the stlr->ldar SC stall. */
 typedef uint16_t __attribute__((aligned(1))) rc_u16_u;
 typedef uint32_t __attribute__((aligned(1))) rc_u32_u;
