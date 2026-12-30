@@ -45,7 +45,8 @@ typedef struct BbWatch {
 } BbWatch;
 void bbcpu_watch_dump(void);
 
-typedef struct BbRecompCache BbRecompCache;
+typedef struct BbRecompSet BbRecompSet;
+typedef uint64_t __attribute__((aligned(1), may_alias)) bb_u64_u;
 
 typedef struct BbCpu {
     union {
@@ -81,8 +82,12 @@ typedef struct BbCpu {
     /* Calls of recompiled functions not yet added to bbcpu_recomp_calls (trace.h). Tail fields
      * stay after pre-existing ones so older compiled libraries read earlier offsets unchanged. */
     uint32_t recomp_pending;
-    /* Per-thread L1 direct-mapped cache for recompiled function lookups (recomp.c). */
-    BbRecompCache *recomp_cache;
+    /* Per-thread L1 2-way set-associative cache for recompiled function lookups (recomp.c). */
+    BbRecompSet *recomp_cache;
+    uint64_t recomp_epoch;
+    uint32_t native_pending;
+    uint32_t host_calls_pending;
+    uint32_t target_tick;
 } BbCpu;
 _Static_assert(offsetof(BbCpu, guest) == 0 &&
                offsetof(BbCpu, r) == offsetof(BbGuestRegs, r) &&
@@ -149,7 +154,10 @@ extern int bbcpu_code_range_count;
 const BbBlock *bbcpu_block(uint64_t rip);
 static inline int bbcpu_is_guest_code(uint64_t address) {
     const int n = bbcpu_code_range_count;
-    for (int i = 0; i < n; ++i)
+    if (__builtin_expect(n > 0 && address >= bbcpu_code_ranges[0].start &&
+                             address < bbcpu_code_ranges[0].end, 1))
+        return 1;
+    for (int i = 1; i < n; ++i)
         if (address >= bbcpu_code_ranges[i].start && address < bbcpu_code_ranges[i].end) return 1;
     return 0;
 }
@@ -262,6 +270,8 @@ void bbcpu_apply_host_fp(uint32_t mxcsr);
 BbCpu *bbcpu_current_cpu_if_any(void);
 /* Invalidates per-thread recompiled lookup caches (recomp.c). */
 void bbcpu_recomp_cache_invalidate(void);
+/* Frees a thread's per-thread recompiled lookup cache (recomp.c). */
+void bbcpu_recomp_cache_free(BbCpu *cpu);
 /* Direct dispatch for host -> guest calls when target is recompiled, native-rc, or an import stub.
  * Expects cpu->r[arg_regs], cpu->r[RSP] pointing at the sentinel return address, and cpu->rip == fn.
  * Returns 1 if dispatched (cpu->rip holds the return destination), 0 to fall back to bbcpu_run. */

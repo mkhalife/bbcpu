@@ -28,24 +28,28 @@ uint64_t bbcpu_recomp_calls;
 
 static uint64_t slot_of(uint64_t address) { return (address * 0x9e3779b97f4a7c15ull) >> table_shift; }
 
-/* Per-thread L1 direct-mapped cache of lookup_recomp results (including negative hits when
- * address != 0 and fn == NULL). 2048 entries * 16 B = 32 KiB per thread, fitting in L1D on Apple
- * Silicon with zero cross-core contention and zero TLV lookup on rc_call / rc_tail. */
+/* Per-thread L1 2-way set-associative cache of lookup_recomp results (including negative hits
+ * when address != 0 and fn == NULL). 1024 sets * 32 B = 32 KiB per thread, 128 B aligned so no
+ * set ever straddles a cache line, with zero cross-core contention and zero TLV lookup. */
 enum {
-    RECOMP_CACHE_BITS = 11,
-    RECOMP_CACHE_SIZE = 1u << RECOMP_CACHE_BITS,
+    RECOMP_SET_BITS = 10,
+    RECOMP_SETS = 1u << RECOMP_SET_BITS,
 };
 typedef struct { uint64_t address; RcFn fn; } BbRecompCacheEntry;
-struct BbRecompCache {
-    uint64_t epoch;
-    BbRecompCacheEntry entries[RECOMP_CACHE_SIZE];
+struct BbRecompSet {
+    BbRecompCacheEntry way[2];
 };
+_Static_assert(sizeof(BbRecompSet) == 32, "2-way set must be 32 bytes (no cache-line straddle)");
 /* Bumped with release ordering whenever the dispatch table or exclusion state changes; starts at
- * 1 so freshly zeroed caches (epoch 0) always sync on first use. */
+ * 1 so freshly zeroed caches (recomp_epoch 0) always sync on first use. */
 static uint64_t table_epoch = 1;
 
-static inline uint64_t recomp_cache_slot(uint64_t address) {
-    return (address * 0x9e3779b97f4a7c15ull) >> (64 - RECOMP_CACHE_BITS);
+static inline uint32_t recomp_set_index(uint64_t address) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    return __builtin_arm_crc32d(0u, address) & (RECOMP_SETS - 1u);
+#else
+    return (uint32_t)(((address >> 4) ^ (address >> 14)) & (RECOMP_SETS - 1u));
+#endif
 }
 
 static RcFn lookup_recomp_table(uint64_t address) {
@@ -60,38 +64,64 @@ void bbcpu_recomp_cache_invalidate(void) {
     __atomic_add_fetch(&table_epoch, 1, __ATOMIC_RELEASE);
 }
 
+void bbcpu_recomp_cache_free(BbCpu *cpu) {
+    if (!cpu) return;
+    free(cpu->recomp_cache);
+    cpu->recomp_cache = NULL;
+    cpu->recomp_epoch = 0;
+}
+
+__attribute__((noinline)) void bbcpu_recomp_flush_count(BbCpu *cpu) {
+    __atomic_add_fetch(&bbcpu_recomp_calls, cpu->recomp_pending, __ATOMIC_RELAXED);
+    cpu->recomp_pending = 0;
+}
+
 static __attribute__((noinline)) RcFn lookup_recomp_cpu_slow(BbCpu *cpu, uint64_t address) {
     if (!table || !address) return NULL;
-    BbRecompCache *cache = cpu->recomp_cache;
-    if (__builtin_expect(!cache, 0)) {
-        cache = calloc(1, sizeof(*cache));
-        if (!cache) abort();
-        cpu->recomp_cache = cache;
+    BbRecompSet *sets = cpu->recomp_cache;
+    if (__builtin_expect(!sets, 0)) {
+        void *mem = NULL;
+        if (posix_memalign(&mem, 128, RECOMP_SETS * sizeof(*sets)) != 0 || !mem) abort();
+        memset(mem, 0, RECOMP_SETS * sizeof(*sets));
+        sets = mem;
+        cpu->recomp_cache = sets;
+        cpu->recomp_epoch = 0;
     }
     const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cache->epoch != epoch, 0)) {
-        memset(cache->entries, 0, sizeof(cache->entries));
-        cache->epoch = epoch;
+    if (__builtin_expect(cpu->recomp_epoch != epoch, 0)) {
+        memset(sets, 0, RECOMP_SETS * sizeof(*sets));
+        cpu->recomp_epoch = epoch;
     }
     const RcFn fn = lookup_recomp_table(address);
     if (__builtin_expect(__atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE) == epoch, 1)) {
-        cache->entries[recomp_cache_slot(address)] = (BbRecompCacheEntry){address, fn};
+        BbRecompSet *set = &sets[recomp_set_index(address)];
+        if (set->way[0].address == address) {
+            set->way[0].fn = fn;
+        } else {
+            set->way[1] = set->way[0];
+            set->way[0] = (BbRecompCacheEntry){address, fn};
+        }
     }
     return fn;
 }
 
 static inline __attribute__((always_inline)) RcFn lookup_recomp_cpu(BbCpu *cpu, uint64_t address) {
-    BbRecompCache *cache = cpu->recomp_cache;
-    if (__builtin_expect(cache != NULL, 1)) {
+    BbRecompSet *sets = cpu->recomp_cache;
+    if (__builtin_expect(sets != NULL && address != 0, 1)) {
         /* Relaxed load avoids stlr->ldar StoreLoad stalls on the hot hit path;
          * lookup_recomp_cpu_slow synchronizes with acquire ordering on mismatch or miss. */
         const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
-        if (__builtin_expect(cache->epoch == epoch, 1)) {
-            const BbRecompCacheEntry *e = &cache->entries[recomp_cache_slot(address)];
-            if (__builtin_expect(e->address == address, 1)) return e->fn;
+        if (__builtin_expect(cpu->recomp_epoch == epoch, 1)) {
+            const BbRecompSet *set = &sets[recomp_set_index(address)];
+            if (__builtin_expect(set->way[0].address == address, 1)) return set->way[0].fn;
+            if (set->way[1].address == address) return set->way[1].fn;
         }
     }
     return lookup_recomp_cpu_slow(cpu, address);
+}
+
+RcFn bbcpu_recomp_at_cpu(BbCpu *cpu, uint64_t address) {
+    return cpu ? lookup_recomp_cpu(cpu, address) : lookup_recomp_table(address);
 }
 
 RcFn bbcpu_recomp_at(uint64_t address) {
@@ -369,16 +399,21 @@ static void count_batched(uint64_t *total, uint32_t *pending) {
         *pending = 0;
     }
 }
-static _Thread_local uint32_t pending_runs, pending_host_calls;
+static _Thread_local uint32_t pending_runs;
 /* BB_RECOMP_TARGETS=1: the targets of calls into the translator, and the host functions the
  * import stubs reach, counted (sampled 1 in 64). */
 enum { TARGET_SLOTS = 4096 };
 typedef struct { uint64_t rip, count; } Target;
 static Target targets[TARGET_SLOTS], host_targets[TARGET_SLOTS];
-static int count_targets(void) {
-    static int value = -1;
-    if (value < 0) value = getenv("BB_RECOMP_TARGETS") && getenv("BB_RECOMP_TARGETS")[0] == '1';
-    return value;
+static int targets_enabled = -1;
+static inline int count_targets(void) {
+    int v = __atomic_load_n(&targets_enabled, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *env = getenv("BB_RECOMP_TARGETS");
+        v = (env && env[0] == '1') ? 1 : 0;
+        __atomic_store_n(&targets_enabled, v, __ATOMIC_RELAXED);
+    }
+    return v;
 }
 static void note_target_in(Target *table, uint64_t rip) {
     for (uint32_t i = 0, h = (uint32_t)((rip * 0x9e3779b97f4a7c15ull) >> 52); i < 16; ++i) {
@@ -390,14 +425,14 @@ static void note_target_in(Target *table, uint64_t rip) {
         }
     }
 }
-static void note_target(uint64_t rip) {
-    static _Thread_local uint32_t tick;
-    if ((++tick & 63) || !count_targets()) return;
+static void note_target(BbCpu *cpu, uint64_t rip) {
+    if (__builtin_expect(!count_targets(), 1)) return;
+    if (++cpu->target_tick & 63) return;
     note_target_in(targets, rip);
 }
-static void note_host_target(uint64_t host) {
-    static _Thread_local uint32_t tick;
-    if ((++tick & 63) || !count_targets()) return;
+static void note_host_target(BbCpu *cpu, uint64_t host) {
+    if (__builtin_expect(!count_targets(), 1)) return;
+    if (++cpu->target_tick & 63) return;
     note_target_in(host_targets, host);
 }
 /* The ten busiest entries of a table, counts taken (each sample stands for 64). */
@@ -432,7 +467,7 @@ static void run_translated(BbCpu *cpu, uint64_t slot) {
     }
     const volatile uint32_t depth = frame_depth++;
     count_batched(&translated_runs, &pending_runs);
-    note_target(cpu->rip);
+    note_target(cpu, cpu->rip);
     if (depth + 1 > __atomic_load_n(&deepest_frame, __ATOMIC_RELAXED)) __atomic_store_n(&deepest_frame, depth + 1, __ATOMIC_RELAXED);
     const uint64_t stop = FRAME_BASE + (uint64_t)depth * 16;
     frames[depth].back = bb_load(slot, 8);
@@ -494,7 +529,7 @@ static int call_import(BbCpu *cpu, uint64_t target) {
             }
             const void *nfn = bbcpu_native_at(host);
             if (nfn) {
-                bbcpu_note_native_call();
+                bbcpu_note_native_call_cpu(cpu);
                 cpu->rip = (uint64_t)(uintptr_t)nfn;
                 bbcpu_call_host_at_rip(cpu);
                 return 1;
@@ -507,8 +542,8 @@ static int call_import(BbCpu *cpu, uint64_t target) {
         fn(cpu);
         return 1;
     }
-    count_batched(&host_calls, &pending_host_calls);
-    note_host_target(host);
+    count_batched(&host_calls, &cpu->host_calls_pending);
+    note_host_target(cpu, host);
     cpu->rip = host;
     bbcpu_call_host_at_rip(cpu); /* pops the return address into rip */
     return 1;
@@ -526,14 +561,14 @@ static int call_native(BbCpu *cpu, uint64_t target) {
     }
     const void *fn = bbcpu_native_at(target);
     if (!fn) return 0;
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     cpu->rip = (uint64_t)(uintptr_t)fn;
     bbcpu_call_host_at_rip(cpu);
     return 1;
 }
 
-/* The rest of rc_call and rc_tail, out of line: their recompiled path then needs no stack frame.
- * Not cold: every host import the generator does not inline comes through here. */
+/* Out-of-line slow paths for rc_call and rc_tail so their hit paths have zero bl calls and zero
+ * stack frames (tail-call only). */
 static __attribute__((noinline)) void call_other(BbCpu *cpu, uint64_t target, uint64_t next) {
     if (call_import(cpu, target) || call_native(cpu, target)) return;
     /* The translator (and natives, imports: bbcpu_run calls them). */
@@ -547,34 +582,94 @@ static __attribute__((noinline)) void tail_other(BbCpu *cpu) {
     run_translated(cpu, cpu->r[RSP]);
     cpu->rip = back;
 }
-
-static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
-    const RcFn fn = lookup_recomp_cpu(cpu, target);
-    cpu->r[RSP] -= 8;
-    bb_store(cpu->r[RSP], 8, next); /* the stack keeps x86 ordering (rc.h) */
-    if (__builtin_expect(!fn, 0)) {
-        call_other(cpu, target, next);
+static __attribute__((noinline)) void rc_call_miss(BbCpu *cpu, uint64_t target, uint64_t next) {
+    const RcFn fn = lookup_recomp_cpu_slow(cpu, target);
+    if (fn) {
+        bbcpu_recomp_counted(cpu);
+        cpu->rip = target;
+        fn(cpu);
         return;
     }
-    bbcpu_recomp_counted(cpu);
-    cpu->rip = target;
-    fn(cpu);
+    call_other(cpu, target, next);
+}
+static __attribute__((noinline)) void rc_tail_miss(BbCpu *cpu) {
+    const RcFn fn = lookup_recomp_cpu_slow(cpu, cpu->rip);
+    if (fn) {
+        bbcpu_recomp_counted(cpu);
+        fn(cpu);
+        return;
+    }
+    tail_other(cpu);
+}
+
+static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
+    const uint64_t rsp = cpu->r[RSP] - 8;
+    cpu->r[RSP] = rsp;
+    *(volatile bb_u64_u *)(uintptr_t)rsp = next;
+    BbRecompSet *sets = cpu->recomp_cache;
+    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
+    const uint32_t pend = cpu->recomp_pending;
+    if (__builtin_expect(sets != NULL && cpu->recomp_epoch == epoch && target != 0 &&
+                             pend < 4095u, 1)) {
+        const BbRecompSet *set = &sets[recomp_set_index(target)];
+        RcFn fn;
+        if (__builtin_expect(set->way[0].address == target, 1)) {
+            fn = set->way[0].fn;
+        } else if (set->way[1].address == target) {
+            fn = set->way[1].fn;
+        } else {
+            rc_call_miss(cpu, target, next);
+            return;
+        }
+        if (__builtin_expect(fn != NULL, 1)) {
+            cpu->recomp_pending = pend + 1u;
+            cpu->rip = target;
+            fn(cpu);
+            return;
+        }
+    }
+    rc_call_miss(cpu, target, next);
 }
 
 static void rc_tail(BbCpu *cpu) {
-    const RcFn fn = lookup_recomp_cpu(cpu, cpu->rip);
-    if (__builtin_expect(!fn, 0)) {
-        tail_other(cpu);
-        return;
+    const uint64_t target = cpu->rip;
+    BbRecompSet *sets = cpu->recomp_cache;
+    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
+    const uint32_t pend = cpu->recomp_pending;
+    if (__builtin_expect(sets != NULL && cpu->recomp_epoch == epoch && target != 0 &&
+                             pend < 4095u, 1)) {
+        const BbRecompSet *set = &sets[recomp_set_index(target)];
+        RcFn fn;
+        if (__builtin_expect(set->way[0].address == target, 1)) {
+            fn = set->way[0].fn;
+        } else if (set->way[1].address == target) {
+            fn = set->way[1].fn;
+        } else {
+            rc_tail_miss(cpu);
+            return;
+        }
+        if (__builtin_expect(fn != NULL, 1)) {
+            cpu->recomp_pending = pend + 1u;
+            fn(cpu);
+            return;
+        }
     }
-    bbcpu_recomp_counted(cpu);
-    fn(cpu);
+    rc_tail_miss(cpu);
 }
 
 int bbcpu_recomp_try_call(BbCpu *cpu, uint64_t fn) {
     if (__builtin_expect(bbcpu_record_armed, 0)) return 0;
     if (__builtin_expect(bbcpu_probe_count && bbcpu_probe_at(fn), 0)) return 0;
     if (__builtin_expect(!recomp_here(), 0)) return 0;
+    if (__builtin_expect(bbcpu_native_nonrc_count, 0) && bbcpu_native_at(fn)) return 0;
+    if (__builtin_expect(bbcpu_recomp_count != 0, 1)) {
+        const RcFn rfn = lookup_recomp_cpu(cpu, fn);
+        if (__builtin_expect(rfn != NULL, 1)) {
+            bbcpu_recomp_counted(cpu);
+            rfn(cpu);
+            return 1;
+        }
+    }
     if (__builtin_expect(bbcpu_native_count, 0)) {
         const RcFn nrc = bbcpu_native_rc_at(fn);
         if (nrc) {
@@ -582,13 +677,6 @@ int bbcpu_recomp_try_call(BbCpu *cpu, uint64_t fn) {
             return 1;
         }
         if (bbcpu_native_at(fn)) return 0;
-    }
-    if (__builtin_expect(!bbcpu_recomp_count, 0)) return 0;
-    const RcFn rfn = lookup_recomp_cpu(cpu, fn);
-    if (__builtin_expect(rfn != NULL, 1)) {
-        bbcpu_recomp_counted(cpu);
-        rfn(cpu);
-        return 1;
     }
     return call_import(cpu, fn);
 }
@@ -598,8 +686,9 @@ static void rc_call_checked(BbCpu *cpu, uint64_t target, uint64_t next) {
         rc_call(cpu, target, next);
         return;
     }
-    cpu->r[RSP] -= 8;
-    bb_store(cpu->r[RSP], 8, next);
+    const uint64_t rsp = cpu->r[RSP] - 8;
+    cpu->r[RSP] = rsp;
+    *(volatile bb_u64_u *)(uintptr_t)rsp = next;
     call_other(cpu, target, next);
 }
 static void rc_tail_checked(BbCpu *cpu) {
@@ -746,6 +835,10 @@ size_t bbcpu_recomp_functions(void) {
 
 void bbcpu_recomp_load(uint64_t image_base) {
     recomp_image_base = image_base;
+    {
+        const char *env = getenv("BB_RECOMP_TARGETS");
+        __atomic_store_n(&targets_enabled, (env && env[0] == '1') ? 1 : 0, __ATOMIC_RELAXED);
+    }
     const char *path = getenv("BB_RECOMP_LIB");
     if (!path || !*path) return;
     void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);

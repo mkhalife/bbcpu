@@ -46,6 +46,7 @@ uint64_t bbcpu_record_call(BbCpu *cpu);
 
 /* Native versions of game functions (native.c): the host function replacing `address`, or NULL. */
 extern int bbcpu_native_count;
+extern int bbcpu_native_nonrc_count;
 extern uint64_t bbcpu_native_calls; /* calls run natively (statistics) */
 const void *bbcpu_native_at(uint64_t address);
 /* Runs native function `fn` for a guest call about to be made (its arguments in the registers,
@@ -70,13 +71,13 @@ extern uint64_t bbcpu_recomp_calls;
 /* Counts a call of a recompiled function: per thread (in its BbCpu, not TLS: a lookup per call),
  * added to bbcpu_recomp_calls in batches (one shared counter costs as much as a short function
  * when every thread calls them). */
+void bbcpu_recomp_flush_count(BbCpu *cpu);
 static inline void bbcpu_recomp_counted(BbCpu *cpu) {
-    if (++cpu->recomp_pending == 4096) {
-        __atomic_add_fetch(&bbcpu_recomp_calls, cpu->recomp_pending, __ATOMIC_RELAXED);
-        cpu->recomp_pending = 0;
-    }
+    if (__builtin_expect(++cpu->recomp_pending >= 4096u, 0))
+        bbcpu_recomp_flush_count(cpu);
 }
 RcFn bbcpu_recomp_at(uint64_t address);
+RcFn bbcpu_recomp_at_cpu(BbCpu *cpu, uint64_t address);
 /* Whether this thread runs recompiled functions (BB_RECOMP_THREADS, diagnostics). Without a
  * thread filter (bbcpu_recomp_load sets the flag) only the flag is read. */
 extern int bbcpu_recomp_threads_filtered;

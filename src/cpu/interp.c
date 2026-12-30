@@ -933,14 +933,14 @@ uint64_t bbcpu_step(BbCpu *cpu, const BbInsn *in) {
     if (__builtin_expect(bbcpu_native_count, 0) && !(bbcpu_record_armed && bbcpu_record_target(cpu->rip))) {
         const void *fn = bbcpu_native_at(cpu->rip);
         if (fn) {
-            bbcpu_note_native_call();
+            bbcpu_note_native_call_cpu(cpu);
             call_host(cpu, (uint64_t)(uintptr_t)fn, cpu->r[RSP] + 8);
             return pop(cpu);
         }
     }
     /* A recompiled version of the function (recomp.c), unless it is being recorded. */
     if (__builtin_expect(bbcpu_recomp_count, 0) && !(bbcpu_record_armed && bbcpu_record_target(cpu->rip))) {
-        const RcFn fn = bbcpu_recomp_at(cpu->rip);
+        const RcFn fn = bbcpu_recomp_at_cpu(cpu, cpu->rip);
         if (fn && bbcpu_recomp_thread_ok()) {
             bbcpu_recomp_counted(cpu);
             fn(cpu);
@@ -969,7 +969,7 @@ uint64_t bbcpu_step_insn(BbCpu *cpu, const BbInsn *in) {
 }
 
 void bbcpu_call_native(BbCpu *cpu, const void *fn) {
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     call_host(cpu, (uint64_t)(uintptr_t)fn, cpu->r[RSP]); /* a call: no return address pushed */
 }
 

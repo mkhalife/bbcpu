@@ -41,6 +41,7 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
  * state (no ymm0-15 or x87 stack copy) and dispatches directly into recompiled/native-rc targets
  * without bouncing through bbcpu_run when eligible. Behaves identically when depth == 0. */
 uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args);
+uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args);
 /* Like bbcpu_call with SysV integer arguments (rdi rsi rdx rcx r8 r9) and vector ones (xmm0-7);
  * rax, rdx and xmm0, xmm1 back. */
 void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][16], uint64_t out_gpr[2],
@@ -54,6 +55,7 @@ void bbcpu_set_native(uint64_t address, const void *fn);
 void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn);
 /* Thread-local batched increment for bbcpu_native_calls statistics. */
 void bbcpu_note_native_call(void);
+void bbcpu_note_native_call_cpu(BbCpu *cpu);
 /* Probes (diagnostics): host function `fn` runs when guest code reaches `address`, with the
  * guest's registers (rax rcx rdx rbx rsp rbp rsi rdi r8-r15) and `tag`; the guest code then runs
  * as usual. Set before guest code runs. */
@@ -147,6 +149,7 @@ static inline int bbcpu_is_guest(uintptr_t address) { (void)address; return 0; }
 static inline void bbcpu_add_guest_code(uintptr_t start, size_t size) { (void)start; (void)size; }
 static inline void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn) { (void)address; (void)fn; }
 static inline void bbcpu_note_native_call(void) {}
+static inline void bbcpu_note_native_call_cpu(BbCpu *cpu) { (void)cpu; }
 static inline void bbcpu_recomp_exclude(uint64_t address, size_t size) { (void)address; (void)size; }
 static inline void bbcpu_recomp_allow_patch(uint64_t address, const void *orig, size_t size) { (void)address; (void)orig; (void)size; }
 static inline void bbcpu_invalidate(uintptr_t address, size_t size) { (void)address; (void)size; }
@@ -155,6 +158,9 @@ static inline uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args)
 }
 static inline uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
     (void)fn; (void)count; (void)args; return 0;
+}
+static inline uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
+    (void)cpu; (void)fn; (void)count; (void)args; return 0;
 }
 static inline void bbcpu_set_thread_pointer(uintptr_t tcb) { (void)tcb; }
 static inline void bbcpu_set_thread_label(const char *name) { (void)name; }

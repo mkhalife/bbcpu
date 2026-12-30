@@ -10,6 +10,7 @@ enum { BUCKETS = 4096 };
 typedef struct Native { uint64_t address; const void *fn; RcFn rc_fn; struct Native *next; } Native;
 static Native *buckets[BUCKETS];
 int bbcpu_native_count;
+int bbcpu_native_nonrc_count;
 uint64_t bbcpu_native_calls;
 static _Thread_local uint32_t pending_native_calls;
 
@@ -30,7 +31,9 @@ static Native *find_or_add_native(uint64_t address) {
 }
 
 void bbcpu_set_native(uint64_t address, const void *fn) {
-    find_or_add_native(address)->fn = fn;
+    Native *n = find_or_add_native(address);
+    if (!n->fn && fn) ++bbcpu_native_nonrc_count;
+    n->fn = fn;
 }
 
 void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn) {
@@ -41,6 +44,17 @@ void bbcpu_note_native_call(void) {
     if (++pending_native_calls == 256) {
         __atomic_add_fetch(&bbcpu_native_calls, pending_native_calls, __ATOMIC_RELAXED);
         pending_native_calls = 0;
+    }
+}
+
+void bbcpu_note_native_call_cpu(BbCpu *cpu) {
+    if (__builtin_expect(!cpu, 0)) {
+        bbcpu_note_native_call();
+        return;
+    }
+    if (__builtin_expect(++cpu->native_pending == 256u, 0)) {
+        __atomic_add_fetch(&bbcpu_native_calls, cpu->native_pending, __ATOMIC_RELAXED);
+        cpu->native_pending = 0;
     }
 }
 

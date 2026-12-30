@@ -2,6 +2,7 @@
 /* bbcpu: per-thread guest CPU state and host -> guest calls. */
 #include "cpu_internal.h"
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -194,6 +195,16 @@ void bbcpu_watch_dump(void) {
     }
 }
 
+static pthread_key_t cpu_cleanup_key;
+static pthread_once_t cpu_cleanup_once = PTHREAD_ONCE_INIT;
+static void cpu_cleanup_dtor(void *p) {
+    BbCpu *cpu = (BbCpu *)p;
+    if (cpu) bbcpu_recomp_cache_free(cpu);
+}
+static void init_cpu_cleanup(void) {
+    pthread_key_create(&cpu_cleanup_key, cpu_cleanup_dtor);
+}
+
 static BbCpu *current_cpu(void) {
     if (tls_cpu) return tls_cpu;
     BbCpu *cpu = calloc(1, sizeof(*cpu));
@@ -206,6 +217,8 @@ static BbCpu *current_cpu(void) {
     __atomic_add_fetch(&cpus_created, 1, __ATOMIC_RELAXED);
     watch_init(cpu);
     tls_cpu = cpu;
+    pthread_once(&cpu_cleanup_once, init_cpu_cleanup);
+    pthread_setspecific(cpu_cleanup_key, cpu);
     return cpu;
 }
 
@@ -273,13 +286,14 @@ typedef struct {
 } BbCpuSavedAbi;
 
 static inline void save_cpu_abi(BbCpuSavedAbi *dst, const BbCpu *src) {
-    dst->rbx = src->r[RBX];
-    dst->rsp = src->r[RSP];
-    dst->rbp = src->r[RBP];
-    dst->r12 = src->r[R12];
-    dst->r13 = src->r[R13];
-    dst->r14 = src->r[R14];
-    dst->r15 = src->r[R15];
+    volatile const uint64_t *r = (volatile const uint64_t *)src->r;
+    dst->rbx = r[RBX];
+    dst->rsp = r[RSP];
+    dst->rbp = r[RBP];
+    dst->r12 = r[R12];
+    dst->r13 = r[R13];
+    dst->r14 = r[R14];
+    dst->r15 = r[R15];
     dst->rip = src->rip;
     dst->flags = src->flags;
     dst->jf_flags = src->jf_flags;
@@ -291,13 +305,14 @@ static inline void save_cpu_abi(BbCpuSavedAbi *dst, const BbCpu *src) {
 }
 
 static inline void restore_cpu_abi(BbCpu *dst, const BbCpuSavedAbi *src) {
-    dst->r[RBX] = src->rbx;
-    dst->r[RSP] = src->rsp;
-    dst->r[RBP] = src->rbp;
-    dst->r[R12] = src->r12;
-    dst->r[R13] = src->r13;
-    dst->r[R14] = src->r14;
-    dst->r[R15] = src->r15;
+    volatile uint64_t *r = (volatile uint64_t *)dst->r;
+    r[RBX] = src->rbx;
+    r[RSP] = src->rsp;
+    r[RBP] = src->rbp;
+    r[R12] = src->r12;
+    r[R13] = src->r13;
+    r[R14] = src->r14;
+    r[R15] = src->r15;
     dst->rip = src->rip;
     dst->flags = src->flags;
     dst->jf_flags = src->jf_flags;
@@ -330,7 +345,7 @@ static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *ar
     const uint64_t stop = SENTINEL(cpu->depth);
     rsp &= ~UINT64_C(15);
     rsp -= 8;
-    bb_store(rsp, 8, stop); /* the return address: rsp % 16 == 8 at the callee's entry */
+    *(volatile bb_u64_u *)(uintptr_t)rsp = stop; /* the return address: rsp % 16 == 8 at entry */
     cpu->r[RSP] = rsp;
     cpu->rip = fn;
     if (__builtin_expect(bbcpu_recomp_try_call(cpu, fn), 1)) {
@@ -363,8 +378,8 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     return result;
 }
 
-uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
-    BbCpu *cpu = current_cpu();
+uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
+    if (__builtin_expect(!cpu, 0)) cpu = current_cpu();
     if (__builtin_expect(!bbcpu_is_guest_code(fn), 0)) {
         fprintf(stderr, "bbcpu: call of %p, not guest code\n", (void *)fn);
         abort();
@@ -382,6 +397,10 @@ uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
     --cpu->depth;
     if (cpu->depth) restore_cpu_abi(cpu, &saved);
     return result;
+}
+
+uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
+    return bbcpu_call_abi_cpu(NULL, fn, count, args);
 }
 
 void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][16], uint64_t out_gpr[2],
