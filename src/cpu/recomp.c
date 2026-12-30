@@ -422,10 +422,24 @@ static int call_import(BbCpu *cpu, uint64_t target) {
     const uint64_t host = bb_load(target + 6 + (uint64_t)(int64_t)disp, 8);
     if (!host) return 0;
     if (bbcpu_is_guest_code(host)) {
-        /* What bbcpu_step checks at the target first (probes, a recorded function, a native one)
-         * leaves it to the translator, which runs those. */
+        /* Probes, guards, and recorded functions go through the translator so bbcpu_step runs them. */
         if (!recomp_here() || (bbcpu_record_armed && bbcpu_record_target(host))) return 0;
-        if ((bbcpu_probe_count && bbcpu_probe_at(host)) || (bbcpu_native_count && bbcpu_native_at(host))) return 0;
+        if (bbcpu_probe_count && bbcpu_probe_at(host)) return 0;
+        if (bbcpu_native_count) {
+            const RcFn nrc = bbcpu_native_rc_at(host);
+            if (nrc) {
+                cpu->rip = host;
+                nrc(cpu);
+                return 1;
+            }
+            const void *nfn = bbcpu_native_at(host);
+            if (nfn) {
+                bbcpu_note_native_call();
+                cpu->rip = (uint64_t)(uintptr_t)nfn;
+                bbcpu_call_host_at_rip(cpu);
+                return 1;
+            }
+        }
         const RcFn fn = lookup_recomp(host);
         if (!fn) return 0;
         bbcpu_recomp_counted(cpu);
@@ -443,7 +457,13 @@ static int call_import(BbCpu *cpu, uint64_t target) {
 /* A native version of a game function (native.c), the same way: no translator in between (the
  * game's mutex on iOS, about 130,000 calls a second in play). 1: done, as for call_import. */
 static int call_native(BbCpu *cpu, uint64_t target) {
-    if (!bbcpu_native_count || bbcpu_record_armed) return 0;
+    if (!bbcpu_native_count || bbcpu_record_armed || (bbcpu_probe_count && bbcpu_probe_at(target))) return 0;
+    const RcFn nrc = bbcpu_native_rc_at(target);
+    if (nrc) {
+        cpu->rip = target;
+        nrc(cpu);
+        return 1;
+    }
     const void *fn = bbcpu_native_at(target);
     if (!fn) return 0;
     bbcpu_note_native_call();

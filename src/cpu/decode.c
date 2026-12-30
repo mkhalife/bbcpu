@@ -7,23 +7,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { BUCKETS = 1 << 20, MAX_BLOCK = 64, MAX_RANGES = 16 };
+enum { BUCKETS = 1 << 20, MAX_BLOCK = 64 };
 static BbBlock *buckets[BUCKETS];
 static pthread_mutex_t insert_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t start, end; } ranges[MAX_RANGES];
-static int range_count;
+BbCodeRange bbcpu_code_ranges[BBCPU_MAX_CODE_RANGES];
+int bbcpu_code_range_count;
 static ZydisDecoder decoder;
 static uint64_t decoded_blocks, decoded_insns;
 
 void bbcpu_add_guest_code(uintptr_t start, size_t size) {
-    if (range_count == MAX_RANGES) {
+    if (bbcpu_code_range_count == BBCPU_MAX_CODE_RANGES) {
         fputs("bbcpu: too many guest code ranges\n", stderr);
         abort();
     }
-    ranges[range_count].start = start;
-    ranges[range_count].end = start + size;
-    ++range_count;
-    if (range_count == 1) ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    bbcpu_code_ranges[bbcpu_code_range_count].start = start;
+    bbcpu_code_ranges[bbcpu_code_range_count].end = start + size;
+    ++bbcpu_code_range_count;
+    if (bbcpu_code_range_count == 1) ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
 }
 
 int bbcpu_is_guest(uintptr_t address) { return bbcpu_is_guest_code(address); }
@@ -57,12 +57,6 @@ void bbcpu_invalidate(uintptr_t address, size_t size) {
         for (uint64_t start = first; start < last; ++start) unlink_overlapping(hash(start), address, size);
     }
     pthread_mutex_unlock(&insert_lock);
-}
-
-int bbcpu_is_guest_code(uint64_t address) {
-    for (int i = 0; i < range_count; ++i)
-        if (address >= ranges[i].start && address < ranges[i].end) return 1;
-    return 0;
 }
 
 static uint8_t gpr_index(ZydisRegister reg, uint8_t *high8) {

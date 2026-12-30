@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 /* General registers in x86 encoding order. */
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
@@ -135,8 +138,17 @@ typedef struct {
 void bbcpu_hostcall(const void *fn, BbHostArgs *args);
 
 /* Decode cache. */
+enum { BBCPU_MAX_CODE_RANGES = 16 };
+typedef struct { uint64_t start, end; } BbCodeRange;
+extern BbCodeRange bbcpu_code_ranges[BBCPU_MAX_CODE_RANGES];
+extern int bbcpu_code_range_count;
 const BbBlock *bbcpu_block(uint64_t rip);
-int bbcpu_is_guest_code(uint64_t address);
+static inline int bbcpu_is_guest_code(uint64_t address) {
+    const int n = bbcpu_code_range_count;
+    for (int i = 0; i < n; ++i)
+        if (address >= bbcpu_code_ranges[i].start && address < bbcpu_code_ranges[i].end) return 1;
+    return 0;
+}
 
 /* Interpreter: runs from cpu->rip until rip == stop (the sentinel return address). */
 void bbcpu_run(BbCpu *cpu, uint64_t stop);
@@ -149,8 +161,17 @@ uint64_t bbcpu_step(BbCpu *cpu, const BbInsn *in);
 /* A host function reached at cpu->rip with its return address on the guest stack (interp.c). */
 void bbcpu_call_host_at_rip(BbCpu *cpu);
 BbBlock *bbcpu_block_uncached(uint64_t rip); /* decode.c: the caller frees it */
-/* JIT (jit_arm64.c, arm64 hosts): runs like bbcpu_run; 0 when unavailable (BB_JIT=0). */
-int bbcpu_jit_run(BbCpu *cpu, uint64_t stop);
+/* JIT (jit_arm64.c, arm64 hosts): runs like bbcpu_run; 0 when unavailable (BB_JIT=0 or iOS). */
+extern int bbcpu_jit_state; /* 0 unknown, 1 on, -1 off */
+int bbcpu_jit_run_impl(BbCpu *cpu, uint64_t stop);
+static inline int bbcpu_jit_run(BbCpu *cpu, uint64_t stop) {
+#if defined(__aarch64__) && defined(__APPLE__) && TARGET_OS_IPHONE
+    if (__builtin_expect(__atomic_load_n(&bbcpu_jit_state, __ATOMIC_RELAXED) < 0, 1)) return 0;
+#else
+    if (__builtin_expect(__atomic_load_n(&bbcpu_jit_state, __ATOMIC_RELAXED) < 0, 0)) return 0;
+#endif
+    return bbcpu_jit_run_impl(cpu, stop);
+}
 /* The guest TSC as virtual counter * num / den (arm64; interp.c). */
 void bbcpu_tsc_scale(uint64_t *num, uint64_t *den);
 /* Whether the JIT translates the instruction itself (not through the interpreter). */

@@ -237,10 +237,13 @@ static uint32_t *host_call_stub(A64 *a, const void *fn) {
     return stub;
 }
 
+int bbcpu_jit_state; /* 0 unknown, 1 on, -1 off */
+
 static int jit_init(void) {
-    static int state; /* 0 unknown, 1 on, -1 off */
+    int state = __atomic_load_n(&bbcpu_jit_state, __ATOMIC_ACQUIRE);
     if (state) return state > 0;
     pthread_mutex_lock(&jit_lock);
+    state = bbcpu_jit_state;
     if (!state) {
         const char *env = getenv("BB_JIT");
         void *p = (BB_NO_JIT || (env && env[0] == '0')) ? MAP_FAILED
@@ -299,6 +302,7 @@ static int jit_init(void) {
             state = 1;
             printf("CPU: guest code translated to arm64 (JIT; BB_JIT=0: interpreter)\n");
         }
+        __atomic_store_n(&bbcpu_jit_state, state, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&jit_lock);
     return state > 0;
@@ -2616,7 +2620,7 @@ static void link_exit(uint32_t *site, const void *code) {
     pthread_mutex_unlock(&jit_lock);
 }
 
-int bbcpu_jit_run(BbCpu *cpu, uint64_t stop) {
+int bbcpu_jit_run_impl(BbCpu *cpu, uint64_t stop) {
     if (!jit_init()) return 0;
     static int cc_ready;
     if (!__atomic_load_n(&cc_ready, __ATOMIC_ACQUIRE)) {
@@ -2793,6 +2797,7 @@ int bbcpu_handle_alignment_fault(void *context) {
 }
 
 #else
+int bbcpu_jit_state = -1;
 int bbcpu_fault_guest_regs(void *context, BbGuestRegs *regs) {
     (void)context; (void)regs; return 0;
 }
@@ -2804,7 +2809,7 @@ int bbcpu_handle_alignment_fault(void *context) {
     (void)context;
     return 0;
 }
-int bbcpu_jit_run(BbCpu *cpu, uint64_t stop) {
+int bbcpu_jit_run_impl(BbCpu *cpu, uint64_t stop) {
     (void)cpu;
     (void)stop;
     return 0;
