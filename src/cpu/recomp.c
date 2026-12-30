@@ -28,7 +28,27 @@ uint64_t bbcpu_recomp_calls;
 
 static uint64_t slot_of(uint64_t address) { return (address * 0x9e3779b97f4a7c15ull) >> table_shift; }
 
-static inline __attribute__((always_inline)) RcFn lookup_recomp(uint64_t address) {
+/* Per-thread L1 direct-mapped cache of lookup_recomp results (including negative hits when
+ * address != 0 and fn == NULL). 2048 entries * 16 B = 32 KiB per thread, fitting in L1D on Apple
+ * Silicon with zero cross-core contention and zero TLV lookup on rc_call / rc_tail. */
+enum {
+    RECOMP_CACHE_BITS = 11,
+    RECOMP_CACHE_SIZE = 1u << RECOMP_CACHE_BITS,
+};
+typedef struct { uint64_t address; RcFn fn; } BbRecompCacheEntry;
+struct BbRecompCache {
+    uint64_t epoch;
+    BbRecompCacheEntry entries[RECOMP_CACHE_SIZE];
+};
+/* Bumped with release ordering whenever the dispatch table or exclusion state changes; starts at
+ * 1 so freshly zeroed caches (epoch 0) always sync on first use. */
+static uint64_t table_epoch = 1;
+
+static inline uint64_t recomp_cache_slot(uint64_t address) {
+    return (address * 0x9e3779b97f4a7c15ull) >> (64 - RECOMP_CACHE_BITS);
+}
+
+static RcFn lookup_recomp_table(uint64_t address) {
     if (!table) return NULL;
     for (uint64_t i = slot_of(address);; i = (i + 1) & table_mask) {
         if (table[i].address == address) return table[i].fn;
@@ -36,8 +56,48 @@ static inline __attribute__((always_inline)) RcFn lookup_recomp(uint64_t address
     }
 }
 
+void bbcpu_recomp_cache_invalidate(void) {
+    __atomic_add_fetch(&table_epoch, 1, __ATOMIC_RELEASE);
+}
+
+static __attribute__((noinline)) RcFn lookup_recomp_cpu_slow(BbCpu *cpu, uint64_t address) {
+    if (!table || !address) return NULL;
+    BbRecompCache *cache = cpu->recomp_cache;
+    if (__builtin_expect(!cache, 0)) {
+        cache = calloc(1, sizeof(*cache));
+        if (!cache) abort();
+        cpu->recomp_cache = cache;
+    }
+    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cache->epoch != epoch, 0)) {
+        memset(cache->entries, 0, sizeof(cache->entries));
+        cache->epoch = epoch;
+    }
+    const RcFn fn = lookup_recomp_table(address);
+    if (__builtin_expect(__atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE) == epoch, 1)) {
+        cache->entries[recomp_cache_slot(address)] = (BbRecompCacheEntry){address, fn};
+    }
+    return fn;
+}
+
+static inline __attribute__((always_inline)) RcFn lookup_recomp_cpu(BbCpu *cpu, uint64_t address) {
+    BbRecompCache *cache = cpu->recomp_cache;
+    if (__builtin_expect(cache != NULL, 1)) {
+        /* Relaxed load avoids stlr->ldar StoreLoad stalls on the hot hit path;
+         * lookup_recomp_cpu_slow synchronizes with acquire ordering on mismatch or miss. */
+        const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
+        if (__builtin_expect(cache->epoch == epoch, 1)) {
+            const BbRecompCacheEntry *e = &cache->entries[recomp_cache_slot(address)];
+            if (__builtin_expect(e->address == address, 1)) return e->fn;
+        }
+    }
+    return lookup_recomp_cpu_slow(cpu, address);
+}
+
 RcFn bbcpu_recomp_at(uint64_t address) {
-    return lookup_recomp(address);
+    BbCpu *cpu = bbcpu_current_cpu_if_any();
+    if (cpu) return lookup_recomp_cpu(cpu, address);
+    return lookup_recomp_table(address);
 }
 
 static void reserve(size_t count) {
@@ -440,7 +500,7 @@ static int call_import(BbCpu *cpu, uint64_t target) {
                 return 1;
             }
         }
-        const RcFn fn = lookup_recomp(host);
+        const RcFn fn = lookup_recomp_cpu(cpu, host);
         if (!fn) return 0;
         bbcpu_recomp_counted(cpu);
         cpu->rip = host;
@@ -489,7 +549,7 @@ static __attribute__((noinline)) void tail_other(BbCpu *cpu) {
 }
 
 static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
-    const RcFn fn = lookup_recomp(target);
+    const RcFn fn = lookup_recomp_cpu(cpu, target);
     cpu->r[RSP] -= 8;
     bb_store(cpu->r[RSP], 8, next); /* the stack keeps x86 ordering (rc.h) */
     if (__builtin_expect(!fn, 0)) {
@@ -502,13 +562,35 @@ static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
 }
 
 static void rc_tail(BbCpu *cpu) {
-    const RcFn fn = lookup_recomp(cpu->rip);
+    const RcFn fn = lookup_recomp_cpu(cpu, cpu->rip);
     if (__builtin_expect(!fn, 0)) {
         tail_other(cpu);
         return;
     }
     bbcpu_recomp_counted(cpu);
     fn(cpu);
+}
+
+int bbcpu_recomp_try_call(BbCpu *cpu, uint64_t fn) {
+    if (__builtin_expect(bbcpu_record_armed, 0)) return 0;
+    if (__builtin_expect(bbcpu_probe_count && bbcpu_probe_at(fn), 0)) return 0;
+    if (__builtin_expect(!recomp_here(), 0)) return 0;
+    if (__builtin_expect(bbcpu_native_count, 0)) {
+        const RcFn nrc = bbcpu_native_rc_at(fn);
+        if (nrc) {
+            nrc(cpu);
+            return 1;
+        }
+        if (bbcpu_native_at(fn)) return 0;
+    }
+    if (__builtin_expect(!bbcpu_recomp_count, 0)) return 0;
+    const RcFn rfn = lookup_recomp_cpu(cpu, fn);
+    if (__builtin_expect(rfn != NULL, 1)) {
+        bbcpu_recomp_counted(cpu);
+        rfn(cpu);
+        return 1;
+    }
+    return call_import(cpu, fn);
 }
 
 static void rc_call_checked(BbCpu *cpu, uint64_t target, uint64_t next) {
@@ -650,6 +732,7 @@ void bbcpu_recomp_exclude(uint64_t address, size_t size) {
     excluded[excluded_count].start = address;
     excluded[excluded_count].end = address + size;
     ++excluded_count;
+    bbcpu_recomp_cache_invalidate();
 }
 static int is_excluded(uint64_t start, uint64_t size) {
     for (int i = 0; i < excluded_count; ++i)
@@ -716,6 +799,7 @@ void bbcpu_recomp_load(uint64_t image_base) {
         ++used;
     }
     recomp_used = used;
+    bbcpu_recomp_cache_invalidate();
     printf("Recompiled: %zu of %zu game functions replaced (%d with a hook at the entry), %zu changed by "
            "patches, %zu rewritten live (%s)\n", used, count, hooked_count, changed, kept, path);
     pthread_t thread;

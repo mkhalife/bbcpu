@@ -36,6 +36,11 @@ int bbcpu_enabled(void);
 void bbcpu_add_guest_code(uintptr_t start, size_t size);
 /* Calls guest function `fn` on this thread with up to 6 integer arguments; returns rax. */
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
+/* ABI-boundary fast variant of bbcpu_call for host replacements invoked at x86-64 System V call
+ * boundaries: only saves/restores callee-saved GPRs (rbx, rsp, rbp, r12-r15) plus control/flag
+ * state (no ymm0-15 or x87 stack copy) and dispatches directly into recompiled/native-rc targets
+ * without bouncing through bbcpu_run when eligible. Behaves identically when depth == 0. */
+uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args);
 /* Like bbcpu_call with SysV integer arguments (rdi rsi rdx rcx r8 r9) and vector ones (xmm0-7);
  * rax, rdx and xmm0, xmm1 back. */
 void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][16], uint64_t out_gpr[2],
@@ -148,6 +153,9 @@ static inline void bbcpu_invalidate(uintptr_t address, size_t size) { (void)addr
 static inline uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     (void)fn; (void)count; (void)args; return 0;
 }
+static inline uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
+    (void)fn; (void)count; (void)args; return 0;
+}
 static inline void bbcpu_set_thread_pointer(uintptr_t tcb) { (void)tcb; }
 static inline void bbcpu_set_thread_label(const char *name) { (void)name; }
 static inline void bbcpu_get_fp_control(uint32_t *mxcsr, uint16_t *fcw) { *mxcsr = 0x1f80; *fcw = 0x37f; }
@@ -187,6 +195,37 @@ static inline uint64_t bb_guest_call5(const void *fn, uint64_t a, uint64_t b, ui
                                       uint64_t d, uint64_t e) {
     const uint64_t args[5] = {a, b, c, d, e};
     return bbcpu_call((uintptr_t)fn, 5, args);
+}
+
+/* ABI-boundary convenience helpers (only callee-saved GPRs and control state preserved). */
+static inline uint64_t bb_guest_call_abi0(const void *fn) {
+    return bbcpu_call_abi((uintptr_t)fn, 0, NULL);
+}
+static inline uint64_t bb_guest_call_abi1(const void *fn, uint64_t a) {
+    return bbcpu_call_abi((uintptr_t)fn, 1, &a);
+}
+static inline uint64_t bb_guest_call_abi2(const void *fn, uint64_t a, uint64_t b) {
+    const uint64_t args[2] = {a, b};
+    return bbcpu_call_abi((uintptr_t)fn, 2, args);
+}
+static inline uint64_t bb_guest_call_abi3(const void *fn, uint64_t a, uint64_t b, uint64_t c) {
+    const uint64_t args[3] = {a, b, c};
+    return bbcpu_call_abi((uintptr_t)fn, 3, args);
+}
+static inline uint64_t bb_guest_call_abi4(const void *fn, uint64_t a, uint64_t b, uint64_t c,
+                                          uint64_t d) {
+    const uint64_t args[4] = {a, b, c, d};
+    return bbcpu_call_abi((uintptr_t)fn, 4, args);
+}
+static inline uint64_t bb_guest_call_abi5(const void *fn, uint64_t a, uint64_t b, uint64_t c,
+                                          uint64_t d, uint64_t e) {
+    const uint64_t args[5] = {a, b, c, d, e};
+    return bbcpu_call_abi((uintptr_t)fn, 5, args);
+}
+static inline uint64_t bb_guest_call_abi6(const void *fn, uint64_t a, uint64_t b, uint64_t c,
+                                          uint64_t d, uint64_t e, uint64_t f) {
+    const uint64_t args[6] = {a, b, c, d, e, f};
+    return bbcpu_call_abi((uintptr_t)fn, 6, args);
 }
 
 #ifdef __cplusplus

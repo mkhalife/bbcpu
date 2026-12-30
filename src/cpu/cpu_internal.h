@@ -45,6 +45,8 @@ typedef struct BbWatch {
 } BbWatch;
 void bbcpu_watch_dump(void);
 
+typedef struct BbRecompCache BbRecompCache;
+
 typedef struct BbCpu {
     union {
         BbGuestRegs guest;
@@ -76,9 +78,11 @@ typedef struct BbCpu {
     struct BbJitCacheEntry *jit_cache;
     uint64_t instructions;
     BbWatch *watch; /* allocated only for BB_JIT_WATCH diagnostics */
-    /* Calls of recompiled functions not yet added to bbcpu_recomp_calls (trace.h). Last: libraries
-     * built before it read the fields above at the same offsets. */
+    /* Calls of recompiled functions not yet added to bbcpu_recomp_calls (trace.h). Tail fields
+     * stay after pre-existing ones so older compiled libraries read earlier offsets unchanged. */
     uint32_t recomp_pending;
+    /* Per-thread L1 direct-mapped cache for recompiled function lookups (recomp.c). */
+    BbRecompCache *recomp_cache;
 } BbCpu;
 _Static_assert(offsetof(BbCpu, guest) == 0 &&
                offsetof(BbCpu, r) == offsetof(BbGuestRegs, r) &&
@@ -254,5 +258,13 @@ _Static_assert(__builtin_offsetof(BbHostArgs, xmm1) == 496, "hostcall.S layout")
 
 /* Sets this host thread's FPCR.FZ from the guest MXCSR (cpu.c). */
 void bbcpu_apply_host_fp(uint32_t mxcsr);
+/* Returns this thread's BbCpu if already created, without allocating (cpu.c). */
+BbCpu *bbcpu_current_cpu_if_any(void);
+/* Invalidates per-thread recompiled lookup caches (recomp.c). */
+void bbcpu_recomp_cache_invalidate(void);
+/* Direct dispatch for host -> guest calls when target is recompiled, native-rc, or an import stub.
+ * Expects cpu->r[arg_regs], cpu->r[RSP] pointing at the sentinel return address, and cpu->rip == fn.
+ * Returns 1 if dispatched (cpu->rip holds the return destination), 0 to fall back to bbcpu_run. */
+int bbcpu_recomp_try_call(BbCpu *cpu, uint64_t fn);
 
 #endif

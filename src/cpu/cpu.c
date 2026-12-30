@@ -209,15 +209,120 @@ static BbCpu *current_cpu(void) {
     return cpu;
 }
 
+BbCpu *bbcpu_current_cpu_if_any(void) { return tls_cpu; }
+
 uint64_t bbcpu_guest_rip(void) { return tls_cpu ? tls_cpu->rip : 0; }
 
 uint64_t bbcpu_import_return(void) {
     return tls_cpu && tls_cpu->r[RSP] ? bbcpu_guest_return(bb_load(tls_cpu->r[RSP], 8)) : 0;
 }
 
+typedef struct {
+    uint64_t r[16];
+    uint64_t rip;
+    uint64_t flags;
+    BbVec v[16];
+    uint32_t mxcsr;
+    double st[8];
+    int top;
+    uint16_t fcw, fsw;
+    uint64_t jf_flags, jf_res, jf_ab, jit_link;
+} BbCpuSavedFull;
+
+static inline void save_cpu_full(BbCpuSavedFull *dst, const BbCpu *src) {
+    memcpy(dst->r, src->r, sizeof(dst->r));
+    dst->rip = src->rip;
+    dst->flags = src->flags;
+    memcpy(dst->v, src->v, sizeof(dst->v));
+    dst->mxcsr = src->mxcsr;
+    memcpy(dst->st, src->st, sizeof(dst->st));
+    dst->top = src->top;
+    dst->fcw = src->fcw;
+    dst->fsw = src->fsw;
+    dst->jf_flags = src->jf_flags;
+    dst->jf_res = src->jf_res;
+    dst->jf_ab = src->jf_ab;
+    dst->jit_link = src->jit_link;
+}
+
+static inline void restore_cpu_full(BbCpu *dst, const BbCpuSavedFull *src) {
+    memcpy(dst->r, src->r, sizeof(dst->r));
+    dst->rip = src->rip;
+    dst->flags = src->flags;
+    memcpy(dst->v, src->v, sizeof(dst->v));
+    const uint32_t cur_mxcsr = dst->mxcsr;
+    dst->mxcsr = src->mxcsr;
+    if (__builtin_expect(cur_mxcsr != src->mxcsr, 0)) bbcpu_apply_host_fp(src->mxcsr);
+    memcpy(dst->st, src->st, sizeof(dst->st));
+    dst->top = src->top;
+    dst->fcw = src->fcw;
+    dst->fsw = src->fsw;
+    dst->jf_flags = src->jf_flags;
+    dst->jf_res = src->jf_res;
+    dst->jf_ab = src->jf_ab;
+    dst->jit_link = src->jit_link;
+}
+
+/* Minimal save set for x86-64 System V ABI boundary calls (zero ymm/x87 copy). */
+typedef struct {
+    uint64_t rbx, rsp, rbp, r12, r13, r14, r15;
+    uint64_t rip, flags;
+    uint64_t jf_flags, jf_res, jf_ab, jit_link;
+    uint32_t mxcsr;
+    uint16_t fcw;
+} BbCpuSavedAbi;
+
+static inline void save_cpu_abi(BbCpuSavedAbi *dst, const BbCpu *src) {
+    dst->rbx = src->r[RBX];
+    dst->rsp = src->r[RSP];
+    dst->rbp = src->r[RBP];
+    dst->r12 = src->r[R12];
+    dst->r13 = src->r[R13];
+    dst->r14 = src->r[R14];
+    dst->r15 = src->r[R15];
+    dst->rip = src->rip;
+    dst->flags = src->flags;
+    dst->jf_flags = src->jf_flags;
+    dst->jf_res = src->jf_res;
+    dst->jf_ab = src->jf_ab;
+    dst->jit_link = src->jit_link;
+    dst->mxcsr = src->mxcsr;
+    dst->fcw = src->fcw;
+}
+
+static inline void restore_cpu_abi(BbCpu *dst, const BbCpuSavedAbi *src) {
+    dst->r[RBX] = src->rbx;
+    dst->r[RSP] = src->rsp;
+    dst->r[RBP] = src->rbp;
+    dst->r[R12] = src->r12;
+    dst->r[R13] = src->r13;
+    dst->r[R14] = src->r14;
+    dst->r[R15] = src->r15;
+    dst->rip = src->rip;
+    dst->flags = src->flags;
+    dst->jf_flags = src->jf_flags;
+    dst->jf_res = src->jf_res;
+    dst->jf_ab = src->jf_ab;
+    dst->jit_link = src->jit_link;
+    dst->fcw = src->fcw;
+    const uint32_t cur_mxcsr = dst->mxcsr;
+    dst->mxcsr = src->mxcsr;
+    if (__builtin_expect(cur_mxcsr != src->mxcsr, 0)) bbcpu_apply_host_fp(src->mxcsr);
+}
+
+static uint64_t default_stack_rsp(BbCpu *cpu) {
+    static _Thread_local uint8_t *stack;
+    if (__builtin_expect(!stack, 0)) {
+        stack = runtime_low_map(GUEST_STACK, PROT_READ | PROT_WRITE);
+        if (!stack) abort();
+    }
+    cpu->stack_top = (uint64_t)(uintptr_t)(stack + GUEST_STACK);
+    return (uint64_t)(uintptr_t)(stack + GUEST_STACK - 64);
+}
+
 static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args, uint64_t rsp) {
     static const int arg_regs[6] = {RDI, RSI, RDX, RCX, R8, R9};
-    if (count > 6) {
+    if (__builtin_expect(count > 6, 0)) {
         fputs("bbcpu: more than 6 arguments to a guest call\n", stderr);
         abort();
     }
@@ -228,6 +333,10 @@ static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *ar
     bb_store(rsp, 8, stop); /* the return address: rsp % 16 == 8 at the callee's entry */
     cpu->r[RSP] = rsp;
     cpu->rip = fn;
+    if (__builtin_expect(bbcpu_recomp_try_call(cpu, fn), 1)) {
+        if (__builtin_expect(cpu->rip != stop, 0)) bbcpu_run(cpu, stop);
+        return cpu->r[RAX];
+    }
     bbcpu_run(cpu, stop);
     return cpu->r[RAX];
 }
@@ -235,38 +344,43 @@ static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *ar
 /* Nested calls (a guest -> host call calling back into the guest) keep the outer state. */
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     BbCpu *cpu = current_cpu();
-    if (!bbcpu_is_guest_code(fn)) {
+    if (__builtin_expect(!bbcpu_is_guest_code(fn), 0)) {
         fprintf(stderr, "bbcpu: call of %p, not guest code\n", (void *)fn);
         abort();
     }
-    BbCpu saved;
+    BbCpuSavedFull saved;
     uint64_t rsp;
     if (cpu->depth == 0) {
-        static _Thread_local uint8_t *stack;
-        if (!stack) {
-            stack = runtime_low_map(GUEST_STACK, PROT_READ | PROT_WRITE);
-            if (!stack) abort();
-        }
-        rsp = (uint64_t)(uintptr_t)(stack + GUEST_STACK - 64);
-        cpu->stack_top = (uint64_t)(uintptr_t)(stack + GUEST_STACK);
+        rsp = default_stack_rsp(cpu);
     } else {
-        saved = *cpu;
+        save_cpu_full(&saved, cpu);
         rsp = cpu->r[RSP] - RED_ZONE - 64;
     }
     ++cpu->depth;
     const uint64_t result = run_call(cpu, fn, count, args, rsp);
     --cpu->depth;
-    if (cpu->depth) {
-        const uint64_t instructions = cpu->instructions;
-        const uint32_t recomp_pending = cpu->recomp_pending;
-        const uint64_t rax = cpu->r[RAX];
-        const BbVec xmm0 = cpu->v[0];
-        *cpu = saved;
-        cpu->instructions = instructions;
-        cpu->recomp_pending = recomp_pending;
-        (void)rax;
-        (void)xmm0;
+    if (cpu->depth) restore_cpu_full(cpu, &saved);
+    return result;
+}
+
+uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
+    BbCpu *cpu = current_cpu();
+    if (__builtin_expect(!bbcpu_is_guest_code(fn), 0)) {
+        fprintf(stderr, "bbcpu: call of %p, not guest code\n", (void *)fn);
+        abort();
     }
+    BbCpuSavedAbi saved;
+    uint64_t rsp;
+    if (cpu->depth == 0) {
+        rsp = default_stack_rsp(cpu);
+    } else {
+        save_cpu_abi(&saved, cpu);
+        rsp = cpu->r[RSP] - RED_ZONE - 64;
+    }
+    ++cpu->depth;
+    const uint64_t result = run_call(cpu, fn, count, args, rsp);
+    --cpu->depth;
+    if (cpu->depth) restore_cpu_abi(cpu, &saved);
     return result;
 }
 
@@ -276,7 +390,8 @@ void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][1
     /* bbcpu_call sets the integer arguments; the vector ones go in first (a nested call keeps
      * the outer state, vectors included, and restores it after). */
     if (cpu->depth) {
-        BbCpu saved = *cpu;
+        BbCpuSavedFull saved;
+        save_cpu_full(&saved, cpu);
         for (int i = 0; i < 8; ++i) memcpy(cpu->v[i].b, xmm[i], 16);
         ++cpu->depth;
         out_gpr[0] = run_call(cpu, fn, 6, gpr, cpu->r[RSP] - RED_ZONE - 64);
@@ -284,11 +399,7 @@ void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][1
         out_gpr[1] = cpu->r[RDX];
         memcpy(out_xmm[0], cpu->v[0].b, 16);
         memcpy(out_xmm[1], cpu->v[1].b, 16);
-        const uint64_t instructions = cpu->instructions;
-        const uint32_t recomp_pending = cpu->recomp_pending;
-        *cpu = saved;
-        cpu->instructions = instructions;
-        cpu->recomp_pending = recomp_pending;
+        restore_cpu_full(cpu, &saved);
         return;
     }
     for (int i = 0; i < 8; ++i) memcpy(cpu->v[i].b, xmm[i], 16);
