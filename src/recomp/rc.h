@@ -197,6 +197,26 @@ static inline uint64_t rc_ld_ro(uint64_t address, int size) {
     default: { uint64_t v; memcpy(&v, (const void *)(uintptr_t)address, 8); return v; }
     }
 }
+/* Non-volatile unaligned helpers for provably thread-private stack slots (TSO_STACK_PRIV,
+ * callee_save_private, and direct call/ret return address slots under BB_RECOMP_TSO=stack).
+ * Unlike rc_ld_plain/rc_st_plain (which remain volatile for live-redirect disp32 and GOT slots),
+ * these let the compiler apply forwarding, SROA, and dead-store elimination. */
+static inline uint64_t rc_ld_stack(uint64_t address, int size) {
+    switch (size) {
+    case 1: return *(const uint8_t *)(uintptr_t)address;
+    case 2: { uint16_t v; memcpy(&v, (const void *)(uintptr_t)address, 2); return v; }
+    case 4: { uint32_t v; memcpy(&v, (const void *)(uintptr_t)address, 4); return v; }
+    default: { uint64_t v; memcpy(&v, (const void *)(uintptr_t)address, 8); return v; }
+    }
+}
+static inline void rc_st_stack(uint64_t address, int size, uint64_t value) {
+    switch (size) {
+    case 1: *(uint8_t *)(uintptr_t)address = (uint8_t)value; break;
+    case 2: { uint16_t v = (uint16_t)value; memcpy((void *)(uintptr_t)address, &v, 2); break; }
+    case 4: { uint32_t v = (uint32_t)value; memcpy((void *)(uintptr_t)address, &v, 4); break; }
+    default: memcpy((void *)(uintptr_t)address, &value, 8); break;
+    }
+}
 /* bb_load: ldapr* with RCPC, else ldar*. */
 static inline uint64_t rc_ld_tso(uint64_t address, int size) {
     return bb_load(address, size);
