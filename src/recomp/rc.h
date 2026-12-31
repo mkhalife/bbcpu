@@ -9,6 +9,9 @@
 #ifndef BB_RECOMP_RC_H
 #define BB_RECOMP_RC_H
 #include "../cpu/cpu_internal.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -217,14 +220,76 @@ static inline void rc_st_stack(uint64_t address, int size, uint64_t value) {
     default: memcpy((void *)(uintptr_t)address, &value, 8); break;
     }
 }
-/* bb_load: ldapr* with RCPC, else ldar*. */
+/* Outlined cold slow paths for unaligned atomic-ordered loads/stores so aligned fast paths stay
+ * compact per translation unit without introducing new external symbols. */
+static __attribute__((noinline, cold, unused)) uint64_t rc_ld_unaligned(uint64_t address, int size) {
+#if defined(__aarch64__)
+    uint64_t v = 0;
+    memcpy(&v, (const void *)(uintptr_t)address, (size_t)size);
+    bb_fence_load();
+    return v;
+#else
+    switch (size) {
+    case 1: return *(const uint8_t *)(uintptr_t)address;
+    case 2: { uint16_t v; memcpy(&v, (const void *)(uintptr_t)address, 2); return v; }
+    case 4: { uint32_t v; memcpy(&v, (const void *)(uintptr_t)address, 4); return v; }
+    default: { uint64_t v; memcpy(&v, (const void *)(uintptr_t)address, 8); return v; }
+    }
+#endif
+}
+static __attribute__((noinline, cold, unused)) void rc_st_unaligned(uint64_t address, int size, uint64_t value) {
+#if defined(__aarch64__)
+    bb_fence_store();
+#endif
+    switch (size) {
+    case 1: *(uint8_t *)(uintptr_t)address = (uint8_t)value; break;
+    case 2: { uint16_t v = (uint16_t)value; memcpy((void *)(uintptr_t)address, &v, 2); break; }
+    case 4: { uint32_t v = (uint32_t)value; memcpy((void *)(uintptr_t)address, &v, 4); break; }
+    default: memcpy((void *)(uintptr_t)address, &value, 8); break;
+    }
+}
+/* bb_load/bb_store with outlined cold unaligned slow paths: ldapr* with RCPC, else ldar*. */
 static inline uint64_t rc_ld_tso(uint64_t address, int size) {
+#if defined(__aarch64__)
+    if (__builtin_expect(!(address & (uint64_t)(size - 1)), 1)) {
+        switch (size) {
+        case 1: return __atomic_load_n((const uint8_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
+        case 2: return __atomic_load_n((const uint16_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
+        case 4: return __atomic_load_n((const uint32_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
+        default: return __atomic_load_n((const uint64_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
+        }
+    }
+    return rc_ld_unaligned(address, size);
+#else
     return bb_load(address, size);
+#endif
+}
+static inline void rc_st_tso(uint64_t address, int size, uint64_t value) {
+#if defined(__aarch64__)
+    if (__builtin_expect(!(address & (uint64_t)(size - 1)), 1)) {
+        switch (size) {
+        case 1: __atomic_store_n((uint8_t *)(uintptr_t)address, (uint8_t)value, __ATOMIC_RELEASE); return;
+        case 2: __atomic_store_n((uint16_t *)(uintptr_t)address, (uint16_t)value, __ATOMIC_RELEASE); return;
+        case 4: __atomic_store_n((uint32_t *)(uintptr_t)address, (uint32_t)value, __ATOMIC_RELEASE); return;
+        default: __atomic_store_n((uint64_t *)(uintptr_t)address, value, __ATOMIC_RELEASE); return;
+        }
+    }
+    rc_st_unaligned(address, size, value);
+#else
+    bb_store(address, size, value);
+#endif
 }
 static inline uint64_t rc_ld(uint64_t address, int size) { return rc_ld_tso(address, size); }
-static inline void rc_st(uint64_t address, int size, uint64_t value) { bb_store(address, size, value); }
+static inline void rc_st(uint64_t address, int size, uint64_t value) { rc_st_tso(address, size, value); }
 static inline uint64_t rc_lds(uint64_t address, int size) { return rc_ld_tso(address, size); }
-static inline void rc_sts(uint64_t address, int size, uint64_t value) { bb_store(address, size, value); }
+static inline void rc_sts(uint64_t address, int size, uint64_t value) { rc_st_tso(address, size, value); }
+static inline void rc_fence_stst(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
 
 /* One atomic compare-and-exchange (lock prefixes; the interpreter's atomic_cas): *seen gets the
  * value the operation found. */
@@ -320,10 +385,371 @@ static inline BbVec rc_vld(uint64_t address, int size) {
     return v;
 }
 static inline void rc_vst(uint64_t address, int size, BbVec v) {
-    if (size == 4) { bb_store(address, 4, v.d[0]); return; }
-    if (size == 8) { bb_store(address, 8, v.q[0]); return; }
+    if (size == 4) { rc_st_tso(address, 4, v.d[0]); return; }
+    if (size == 8) { rc_st_tso(address, 8, v.q[0]); return; }
     bb_fence_store();
-    memcpy((void *)address, v.b, (size_t)size);
+    memcpy((void *)(uintptr_t)address, v.b, (size_t)size);
+}
+/* Store-store ordered vector store (dmb ishst on arm64): valid only when strictly preceded in
+ * straight-line code by a full store barrier (dmb ish) with no intervening shared loads. */
+static inline void rc_vst_st(uint64_t address, int size, BbVec v) {
+    if (size == 4) { rc_st_tso(address, 4, v.d[0]); return; }
+    if (size == 8) { rc_st_tso(address, 8, v.q[0]); return; }
+    rc_fence_stst();
+    memcpy((void *)(uintptr_t)address, v.b, (size_t)size);
+}
+
+/* Native 128-bit vector representation and value-returning helpers for functions with zero
+ * 256-bit YMM ops and zero non-VEX SSE ops. Upper 128 bits in BbVec are zeroed only when
+ * spilling a dirty xv[k] back to c->v[k]. */
+typedef uint8_t  rc_v16u8 __attribute__((ext_vector_type(16)));
+typedef int8_t   rc_v16i8 __attribute__((ext_vector_type(16)));
+typedef uint16_t rc_v8u16 __attribute__((ext_vector_type(8)));
+typedef int16_t  rc_v8i16 __attribute__((ext_vector_type(8)));
+typedef uint32_t rc_v4u   __attribute__((ext_vector_type(4)));
+typedef int32_t  rc_v4i   __attribute__((ext_vector_type(4)));
+typedef float    rc_v4f   __attribute__((ext_vector_type(4)));
+typedef double   rc_v2d   __attribute__((ext_vector_type(2)));
+typedef uint64_t rc_v2u64 __attribute__((ext_vector_type(2)));
+typedef int64_t  rc_v2i64 __attribute__((ext_vector_type(2)));
+
+static inline rc_v4f rc_v16_as_f(rc_v4u v) { rc_v4f r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_f(rc_v4f v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+static inline rc_v2d rc_v16_as_d(rc_v4u v) { rc_v2d r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_d(rc_v2d v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+static inline rc_v2u64 rc_v16_as_u64(rc_v4u v) { rc_v2u64 r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_u64(rc_v2u64 v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+static inline rc_v2i64 rc_v16_as_i64(rc_v4u v) { rc_v2i64 r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4i rc_v16_as_i32(rc_v4u v) { rc_v4i r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_i32(rc_v4i v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+static inline rc_v8u16 rc_v16_as_u16(rc_v4u v) { rc_v8u16 r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_u16(rc_v8u16 v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+static inline rc_v8i16 rc_v16_as_i16(rc_v4u v) { rc_v8i16 r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_i16(rc_v8i16 v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+static inline rc_v16u8 rc_v16_as_u8(rc_v4u v) { rc_v16u8 r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_u8(rc_v16u8 v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+static inline rc_v16i8 rc_v16_as_i8(rc_v4u v) { rc_v16i8 r; memcpy(&r, &v, 16); return r; }
+static inline rc_v4u rc_v16_from_i8(rc_v16i8 v) { rc_v4u r; memcpy(&r, &v, 16); return r; }
+
+static inline rc_v4u rc_v16_zero(void) { return (rc_v4u){0, 0, 0, 0}; }
+static inline rc_v4u rc_v16_unpack(const BbVec *src) {
+    rc_v4u v;
+    memcpy(&v, src->b, 16);
+    return v;
+}
+static inline void rc_v16_pack_zero(BbVec *dst, rc_v4u v) {
+    memcpy(dst->b, &v, 16);
+    dst->q[2] = 0;
+    dst->q[3] = 0;
+}
+static inline BbVec rc_v16_to_vec(rc_v4u v) {
+    BbVec r;
+    memset(&r, 0, sizeof(r));
+    memcpy(r.b, &v, 16);
+    return r;
+}
+static inline rc_v4u rc_v16_from_vec(BbVec v) {
+    return rc_v16_unpack(&v);
+}
+static inline rc_v4u rc_v16_gpr(uint64_t value) {
+    return rc_v16_from_u64((rc_v2u64){value, 0});
+}
+static inline rc_v4u rc_v16_ld_plain(uint64_t address, int size) {
+    if (size == 4) { uint32_t x; memcpy(&x, (const void *)(uintptr_t)address, 4); return (rc_v4u){x, 0, 0, 0}; }
+    if (size == 8) { uint64_t x; memcpy(&x, (const void *)(uintptr_t)address, 8); return rc_v16_from_u64((rc_v2u64){x, 0}); }
+    rc_v4u v; memcpy(&v, (const void *)(uintptr_t)address, 16); return v;
+}
+static inline rc_v4u rc_v16_ld_ro(uint64_t address, int size) { return rc_v16_ld_plain(address, size); }
+static inline rc_v4u rc_v16_ld_live(uint64_t address, int size) {
+    if (size == 4) return (rc_v4u){*(const volatile rc_u32_u *)(uintptr_t)address, 0, 0, 0};
+    if (size == 8) return rc_v16_from_u64((rc_v2u64){*(const volatile rc_u64_u *)(uintptr_t)address, 0});
+    rc_v4u v; memcpy(&v, (const void *)(uintptr_t)address, 16); return v;
+}
+static inline rc_v4u rc_v16_ld(uint64_t address, int size) {
+    if (size == 4) return (rc_v4u){(uint32_t)rc_ld_tso(address, 4), 0, 0, 0};
+    if (size == 8) return rc_v16_from_u64((rc_v2u64){rc_ld_tso(address, 8), 0});
+    rc_v4u v; memcpy(&v, (const void *)(uintptr_t)address, 16); bb_fence_load(); return v;
+}
+static inline void rc_v16_st_plain(uint64_t address, int size, rc_v4u v) {
+    if (size == 4) { uint32_t x = v[0]; memcpy((void *)(uintptr_t)address, &x, 4); return; }
+    if (size == 8) { uint64_t x = rc_v16_as_u64(v)[0]; memcpy((void *)(uintptr_t)address, &x, 8); return; }
+    memcpy((void *)(uintptr_t)address, &v, 16);
+}
+static inline void rc_v16_st(uint64_t address, int size, rc_v4u v) {
+    if (size == 4) { rc_st_tso(address, 4, v[0]); return; }
+    if (size == 8) { rc_st_tso(address, 8, rc_v16_as_u64(v)[0]); return; }
+    bb_fence_store();
+    memcpy((void *)(uintptr_t)address, &v, 16);
+}
+static inline void rc_v16_st_st(uint64_t address, int size, rc_v4u v) {
+    if (size == 4) { rc_st_tso(address, 4, v[0]); return; }
+    if (size == 8) { rc_st_tso(address, 8, rc_v16_as_u64(v)[0]); return; }
+    rc_fence_stst();
+    memcpy((void *)(uintptr_t)address, &v, 16);
+}
+
+static inline rc_v4u rc_v16_addps(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    rc_v4u r;
+    __asm__("fadd %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    return rc_v16_from_f(rc_v16_as_f(a) + rc_v16_as_f(b));
+#endif
+}
+static inline rc_v4u rc_v16_subps(rc_v4u a, rc_v4u b) { return rc_v16_from_f(rc_v16_as_f(a) - rc_v16_as_f(b)); }
+static inline rc_v4u rc_v16_mulps(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    rc_v4u r;
+    __asm__("fmul %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    return rc_v16_from_f(rc_v16_as_f(a) * rc_v16_as_f(b));
+#endif
+}
+static inline rc_v4u rc_v16_divps(rc_v4u a, rc_v4u b) { return rc_v16_from_f(rc_v16_as_f(a) / rc_v16_as_f(b)); }
+static inline rc_v4u rc_v16_minps(rc_v4u a, rc_v4u b) {
+    const rc_v4f af = rc_v16_as_f(a), bf = rc_v16_as_f(b);
+#if defined(__aarch64__)
+    const float32x4_t av = (float32x4_t)af, bv = (float32x4_t)bf;
+    return (rc_v4u)vbslq_f32(vcltq_f32(av, bv), av, bv);
+#else
+    return rc_v16_from_f((rc_v4f){af[0] < bf[0] ? af[0] : bf[0], af[1] < bf[1] ? af[1] : bf[1],
+                                  af[2] < bf[2] ? af[2] : bf[2], af[3] < bf[3] ? af[3] : bf[3]});
+#endif
+}
+static inline rc_v4u rc_v16_maxps(rc_v4u a, rc_v4u b) {
+    const rc_v4f af = rc_v16_as_f(a), bf = rc_v16_as_f(b);
+#if defined(__aarch64__)
+    const float32x4_t av = (float32x4_t)af, bv = (float32x4_t)bf;
+    return (rc_v4u)vbslq_f32(vcgtq_f32(av, bv), av, bv);
+#else
+    return rc_v16_from_f((rc_v4f){af[0] > bf[0] ? af[0] : bf[0], af[1] > bf[1] ? af[1] : bf[1],
+                                  af[2] > bf[2] ? af[2] : bf[2], af[3] > bf[3] ? af[3] : bf[3]});
+#endif
+}
+static inline rc_v4u rc_v16_addpd(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    rc_v4u r;
+    __asm__("fadd %0.2d, %1.2d, %2.2d" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    return rc_v16_from_d(rc_v16_as_d(a) + rc_v16_as_d(b));
+#endif
+}
+static inline rc_v4u rc_v16_subpd(rc_v4u a, rc_v4u b) { return rc_v16_from_d(rc_v16_as_d(a) - rc_v16_as_d(b)); }
+static inline rc_v4u rc_v16_mulpd(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    rc_v4u r;
+    __asm__("fmul %0.2d, %1.2d, %2.2d" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    return rc_v16_from_d(rc_v16_as_d(a) * rc_v16_as_d(b));
+#endif
+}
+static inline rc_v4u rc_v16_divpd(rc_v4u a, rc_v4u b) { return rc_v16_from_d(rc_v16_as_d(a) / rc_v16_as_d(b)); }
+static inline rc_v4u rc_v16_minpd(rc_v4u a, rc_v4u b) {
+    const rc_v2d ad = rc_v16_as_d(a), bd = rc_v16_as_d(b);
+#if defined(__aarch64__)
+    const float64x2_t av = (float64x2_t)ad, bv = (float64x2_t)bd;
+    return (rc_v4u)vbslq_f64(vcltq_f64(av, bv), av, bv);
+#else
+    return rc_v16_from_d((rc_v2d){ad[0] < bd[0] ? ad[0] : bd[0], ad[1] < bd[1] ? ad[1] : bd[1]});
+#endif
+}
+static inline rc_v4u rc_v16_maxpd(rc_v4u a, rc_v4u b) {
+    const rc_v2d ad = rc_v16_as_d(a), bd = rc_v16_as_d(b);
+#if defined(__aarch64__)
+    const float64x2_t av = (float64x2_t)ad, bv = (float64x2_t)bd;
+    return (rc_v4u)vbslq_f64(vcgtq_f64(av, bv), av, bv);
+#else
+    return rc_v16_from_d((rc_v2d){ad[0] > bd[0] ? ad[0] : bd[0], ad[1] > bd[1] ? ad[1] : bd[1]});
+#endif
+}
+static inline rc_v4u rc_v16_addss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] += rc_v16_as_f(b)[0]; return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_subss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] -= rc_v16_as_f(b)[0]; return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_mulss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] *= rc_v16_as_f(b)[0]; return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_divss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] /= rc_v16_as_f(b)[0]; return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_minss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); const float y = rc_v16_as_f(b)[0]; r[0] = r[0] < y ? r[0] : y; return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_maxss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); const float y = rc_v16_as_f(b)[0]; r[0] = r[0] > y ? r[0] : y; return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_addsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); r[0] += rc_v16_as_d(b)[0]; return rc_v16_from_d(r); }
+static inline rc_v4u rc_v16_subsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); r[0] -= rc_v16_as_d(b)[0]; return rc_v16_from_d(r); }
+static inline rc_v4u rc_v16_mulsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); r[0] *= rc_v16_as_d(b)[0]; return rc_v16_from_d(r); }
+static inline rc_v4u rc_v16_divsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); r[0] /= rc_v16_as_d(b)[0]; return rc_v16_from_d(r); }
+static inline rc_v4u rc_v16_minsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); const double y = rc_v16_as_d(b)[0]; r[0] = r[0] < y ? r[0] : y; return rc_v16_from_d(r); }
+static inline rc_v4u rc_v16_maxsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); const double y = rc_v16_as_d(b)[0]; r[0] = r[0] > y ? r[0] : y; return rc_v16_from_d(r); }
+
+static inline rc_v4u rc_v16_and(rc_v4u a, rc_v4u b) { return a & b; }
+static inline rc_v4u rc_v16_andn(rc_v4u a, rc_v4u b) { return (~a) & b; }
+static inline rc_v4u rc_v16_or(rc_v4u a, rc_v4u b) { return a | b; }
+static inline rc_v4u rc_v16_xor(rc_v4u a, rc_v4u b) { return a ^ b; }
+
+static inline rc_v4u rc_v16_movss_rr(rc_v4u a, rc_v4u b) { return (rc_v4u){b[0], a[1], a[2], a[3]}; }
+static inline rc_v4u rc_v16_movsd_rr(rc_v4u a, rc_v4u b) {
+    return rc_v16_from_u64((rc_v2u64){rc_v16_as_u64(b)[0], rc_v16_as_u64(a)[1]});
+}
+static inline rc_v4u rc_v16_movshdup(rc_v4u a) { return (rc_v4u){a[1], a[1], a[3], a[3]}; }
+static inline rc_v4u rc_v16_movsldup(rc_v4u a) { return (rc_v4u){a[0], a[0], a[2], a[2]}; }
+static inline rc_v4u rc_v16_movddup(rc_v4u a) { const uint64_t q = rc_v16_as_u64(a)[0]; return rc_v16_from_u64((rc_v2u64){q, q}); }
+static inline rc_v4u rc_v16_bcast_d(rc_v4u a) { const uint32_t d = a[0]; return (rc_v4u){d, d, d, d}; }
+static inline rc_v4u rc_v16_bcast_q(rc_v4u a) { const uint64_t q = rc_v16_as_u64(a)[0]; return rc_v16_from_u64((rc_v2u64){q, q}); }
+static inline rc_v4u rc_v16_bcast_w(rc_v4u a) { const uint16_t w = rc_v16_as_u16(a)[0]; return rc_v16_from_u16((rc_v8u16){w, w, w, w, w, w, w, w}); }
+static inline rc_v4u rc_v16_bcast_b(rc_v4u a) { const uint8_t b = rc_v16_as_u8(a)[0]; return rc_v16_from_u8((rc_v16u8){b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b}); }
+static inline rc_v4u rc_v16_shufps(rc_v4u a, rc_v4u b, int imm) {
+    return (rc_v4u){a[imm & 3], a[(imm >> 2) & 3], b[(imm >> 4) & 3], b[(imm >> 6) & 3]};
+}
+static inline rc_v4u rc_v16_pshufd(rc_v4u a, int imm) {
+    return (rc_v4u){a[imm & 3], a[(imm >> 2) & 3], a[(imm >> 4) & 3], a[(imm >> 6) & 3]};
+}
+static inline rc_v4u rc_v16_shufpd(rc_v4u a, rc_v4u b, int imm) {
+    const rc_v2u64 aq = rc_v16_as_u64(a), bq = rc_v16_as_u64(b);
+    return rc_v16_from_u64((rc_v2u64){aq[imm & 1], bq[(imm >> 1) & 1]});
+}
+static inline rc_v4u rc_v16_unpcklps(rc_v4u a, rc_v4u b) { return (rc_v4u){a[0], b[0], a[1], b[1]}; }
+static inline rc_v4u rc_v16_unpckhps(rc_v4u a, rc_v4u b) { return (rc_v4u){a[2], b[2], a[3], b[3]}; }
+static inline rc_v4u rc_v16_unpcklpd(rc_v4u a, rc_v4u b) { return rc_v16_from_u64((rc_v2u64){rc_v16_as_u64(a)[0], rc_v16_as_u64(b)[0]}); }
+static inline rc_v4u rc_v16_unpckhpd(rc_v4u a, rc_v4u b) { return rc_v16_from_u64((rc_v2u64){rc_v16_as_u64(a)[1], rc_v16_as_u64(b)[1]}); }
+static inline rc_v4u rc_v16_movlhps(rc_v4u a, rc_v4u b) { return rc_v16_from_u64((rc_v2u64){rc_v16_as_u64(a)[0], rc_v16_as_u64(b)[0]}); }
+static inline rc_v4u rc_v16_movhlps(rc_v4u a, rc_v4u b) { return rc_v16_from_u64((rc_v2u64){rc_v16_as_u64(b)[1], rc_v16_as_u64(a)[1]}); }
+
+static inline rc_v4u rc_v16_blendvps(rc_v4u a, rc_v4u b, rc_v4u mk) {
+#if defined(__aarch64__)
+    const uint32x4_t m = (uint32x4_t)vshrq_n_s32((int32x4_t)mk, 31);
+    return (rc_v4u)vbslq_u32(m, (uint32x4_t)b, (uint32x4_t)a);
+#else
+    return (rc_v4u){(mk[0] >> 31) ? b[0] : a[0], (mk[1] >> 31) ? b[1] : a[1],
+                    (mk[2] >> 31) ? b[2] : a[2], (mk[3] >> 31) ? b[3] : a[3]};
+#endif
+}
+static inline rc_v4u rc_v16_blendvpd(rc_v4u a, rc_v4u b, rc_v4u mk) {
+#if defined(__aarch64__)
+    const uint64x2_t m = (uint64x2_t)vshrq_n_s64((int64x2_t)mk, 63);
+    return (rc_v4u)vbslq_u64(m, (uint64x2_t)b, (uint64x2_t)a);
+#else
+    const rc_v2u64 aq = rc_v16_as_u64(a), bq = rc_v16_as_u64(b), mq = rc_v16_as_u64(mk);
+    return rc_v16_from_u64((rc_v2u64){(mq[0] >> 63) ? bq[0] : aq[0], (mq[1] >> 63) ? bq[1] : aq[1]});
+#endif
+}
+static inline rc_v4u rc_v16_pblendvb(rc_v4u a, rc_v4u b, rc_v4u mk) {
+#if defined(__aarch64__)
+    const uint8x16_t m = (uint8x16_t)vshrq_n_s8((int8x16_t)mk, 7);
+    return (rc_v4u)vbslq_u8(m, (uint8x16_t)b, (uint8x16_t)a);
+#else
+    const rc_v16u8 ab = rc_v16_as_u8(a), bb = rc_v16_as_u8(b), mb = rc_v16_as_u8(mk);
+    rc_v16u8 r;
+    for (int i = 0; i < 16; ++i) r[i] = (mb[i] & 0x80) ? bb[i] : ab[i];
+    return rc_v16_from_u8(r);
+#endif
+}
+
+static inline uint32_t rc_v16_movmskps(rc_v4u v) {
+#if defined(__aarch64__)
+    const uint32x4_t s = vshrq_n_u32((uint32x4_t)v, 31);
+    const uint32x4_t m = {1u, 2u, 4u, 8u};
+    return vaddvq_u32(s * m);
+#else
+    return (v[0] >> 31) | ((v[1] >> 31) << 1) | ((v[2] >> 31) << 2) | ((v[3] >> 31) << 3);
+#endif
+}
+static inline uint32_t rc_v16_movmskpd(rc_v4u v) {
+    const rc_v2u64 q = rc_v16_as_u64(v);
+    return (uint32_t)((q[0] >> 63) | ((q[1] >> 63) << 1));
+}
+static inline uint32_t rc_v16_pmovmskb(rc_v4u v) {
+#if defined(__aarch64__)
+    static const uint8_t sh[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t b = vshrq_n_u8((uint8x16_t)v, 7) & vld1q_u8(sh);
+    return (uint32_t)vaddv_u8(vget_low_u8(b)) | ((uint32_t)vaddv_u8(vget_high_u8(b)) << 8);
+#else
+    const rc_v16u8 b = rc_v16_as_u8(v);
+    uint32_t m = 0;
+    for (int i = 0; i < 16; ++i) m |= (uint32_t)(b[i] >> 7) << i;
+    return m;
+#endif
+}
+
+static inline rc_v4u rc_v16_paddd(rc_v4u a, rc_v4u b) { return a + b; }
+static inline rc_v4u rc_v16_psubd(rc_v4u a, rc_v4u b) { return a - b; }
+static inline rc_v4u rc_v16_paddq(rc_v4u a, rc_v4u b) { return rc_v16_from_u64(rc_v16_as_u64(a) + rc_v16_as_u64(b)); }
+static inline rc_v4u rc_v16_psubq(rc_v4u a, rc_v4u b) { return rc_v16_from_u64(rc_v16_as_u64(a) - rc_v16_as_u64(b)); }
+static inline rc_v4u rc_v16_pcmpeqb(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    return (rc_v4u)vceqq_u8((uint8x16_t)a, (uint8x16_t)b);
+#else
+    const rc_v16u8 x = rc_v16_as_u8(a), y = rc_v16_as_u8(b);
+    rc_v16u8 r; for (int i = 0; i < 16; ++i) r[i] = x[i] == y[i] ? 0xff : 0;
+    return rc_v16_from_u8(r);
+#endif
+}
+static inline rc_v4u rc_v16_pcmpeqd(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    return (rc_v4u)vceqq_u32((uint32x4_t)a, (uint32x4_t)b);
+#else
+    return (rc_v4u){a[0] == b[0] ? ~0u : 0, a[1] == b[1] ? ~0u : 0, a[2] == b[2] ? ~0u : 0, a[3] == b[3] ? ~0u : 0};
+#endif
+}
+static inline rc_v4u rc_v16_pcmpeqq(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    return (rc_v4u)vceqq_u64((uint64x2_t)a, (uint64x2_t)b);
+#else
+    const rc_v2u64 x = rc_v16_as_u64(a), y = rc_v16_as_u64(b);
+    return rc_v16_from_u64((rc_v2u64){x[0] == y[0] ? ~0ull : 0, x[1] == y[1] ? ~0ull : 0});
+#endif
+}
+static inline rc_v4u rc_v16_sqrtps(rc_v4u a) {
+#if defined(__aarch64__)
+    return (rc_v4u)vsqrtq_f32((float32x4_t)a);
+#else
+    const rc_v4f x = rc_v16_as_f(a);
+    return rc_v16_from_f((rc_v4f){__builtin_sqrtf(x[0]), __builtin_sqrtf(x[1]), __builtin_sqrtf(x[2]), __builtin_sqrtf(x[3])});
+#endif
+}
+static inline rc_v4u rc_v16_sqrtpd(rc_v4u a) {
+#if defined(__aarch64__)
+    return (rc_v4u)vsqrtq_f64((float64x2_t)a);
+#else
+    const rc_v2d x = rc_v16_as_d(a);
+    return rc_v16_from_d((rc_v2d){__builtin_sqrt(x[0]), __builtin_sqrt(x[1])});
+#endif
+}
+static inline rc_v4u rc_v16_sqrtss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] = __builtin_sqrtf(rc_v16_as_f(b)[0]); return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_sqrtsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); r[0] = __builtin_sqrt(rc_v16_as_d(b)[0]); return rc_v16_from_d(r); }
+static inline rc_v4u rc_v16_rcpps(rc_v4u a) { const rc_v4f x = rc_v16_as_f(a); return rc_v16_from_f((rc_v4f){1.0f / x[0], 1.0f / x[1], 1.0f / x[2], 1.0f / x[3]}); }
+static inline rc_v4u rc_v16_rsqrtps(rc_v4u a) { const rc_v4f x = rc_v16_as_f(rc_v16_sqrtps(a)); return rc_v16_from_f((rc_v4f){1.0f / x[0], 1.0f / x[1], 1.0f / x[2], 1.0f / x[3]}); }
+static inline rc_v4u rc_v16_rcpss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] = 1.0f / rc_v16_as_f(b)[0]; return rc_v16_from_f(r); }
+static inline rc_v4u rc_v16_rsqrtss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] = 1.0f / __builtin_sqrtf(rc_v16_as_f(b)[0]); return rc_v16_from_f(r); }
+static inline float rc_v16_fadd_s(float a, float b) {
+#if defined(__aarch64__)
+    float r;
+    __asm__("fadd %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    return a + b;
+#endif
+}
+static inline double rc_v16_fadd_d(double a, double b) {
+#if defined(__aarch64__)
+    double r;
+    __asm__("fadd %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+#else
+    return a + b;
+#endif
+}
+static inline rc_v4u rc_v16_dpps(rc_v4u a, rc_v4u b, int imm) {
+    const rc_v4f p = rc_v16_as_f(rc_v16_mulps(a, b));
+    const float p0 = (imm & 0x10) ? p[0] : 0.0f;
+    const float p1 = (imm & 0x20) ? p[1] : 0.0f;
+    const float p2 = (imm & 0x40) ? p[2] : 0.0f;
+    const float p3 = (imm & 0x80) ? p[3] : 0.0f;
+    const float sum = rc_v16_fadd_s(rc_v16_fadd_s(p0, p1), rc_v16_fadd_s(p2, p3));
+    return rc_v16_from_f((rc_v4f){(imm & 1) ? sum : 0.0f, (imm & 2) ? sum : 0.0f,
+                                  (imm & 4) ? sum : 0.0f, (imm & 8) ? sum : 0.0f});
+}
+static inline rc_v4u rc_v16_dppd(rc_v4u a, rc_v4u b, int imm) {
+    const rc_v2d p = rc_v16_as_d(rc_v16_mulpd(a, b));
+    const double sum = rc_v16_fadd_d((imm & 0x10) ? p[0] : 0.0, (imm & 0x20) ? p[1] : 0.0);
+    return rc_v16_from_d((rc_v2d){(imm & 1) ? sum : 0.0, (imm & 2) ? sum : 0.0});
 }
 static inline uint64_t rc_wcslen(uint64_t a) {
     const rc_u16_u *p = (const rc_u16_u *)(uintptr_t)a, *e = p;
@@ -394,6 +820,65 @@ static inline int rc_fcompare(double a, double b, int predicate) {
         }
     }
     return r;
+}
+
+static inline rc_v4u rc_v16_cmpps(rc_v4u a, rc_v4u b, int pred) {
+#if defined(__aarch64__)
+    const float32x4_t av = (float32x4_t)a, bv = (float32x4_t)b;
+    switch (pred & 15) {
+    case 0: return (rc_v4u)vceqq_f32(av, bv);
+    case 1: return (rc_v4u)vcltq_f32(av, bv);
+    case 2: return (rc_v4u)vcleq_f32(av, bv);
+    case 3: return (rc_v4u)~(vceqq_f32(av, av) & vceqq_f32(bv, bv));
+    case 4: return (rc_v4u)~vceqq_f32(av, bv);
+    case 5: return (rc_v4u)~vcltq_f32(av, bv);
+    case 6: return (rc_v4u)~vcleq_f32(av, bv);
+    case 7: return (rc_v4u)(vceqq_f32(av, av) & vceqq_f32(bv, bv));
+    case 9: return (rc_v4u)~vcgeq_f32(av, bv);
+    case 10: return (rc_v4u)~vcgtq_f32(av, bv);
+    case 11: return (rc_v4u){0, 0, 0, 0};
+    case 13: return (rc_v4u)vcgeq_f32(av, bv);
+    case 14: return (rc_v4u)vcgtq_f32(av, bv);
+    case 15: return (rc_v4u){~0u, ~0u, ~0u, ~0u};
+    default: break;
+    }
+#endif
+    const rc_v4f af = rc_v16_as_f(a), bf = rc_v16_as_f(b);
+    return (rc_v4u){rc_fcompare(af[0], bf[0], pred) ? ~0u : 0, rc_fcompare(af[1], bf[1], pred) ? ~0u : 0,
+                    rc_fcompare(af[2], bf[2], pred) ? ~0u : 0, rc_fcompare(af[3], bf[3], pred) ? ~0u : 0};
+}
+static inline rc_v4u rc_v16_cmppd(rc_v4u a, rc_v4u b, int pred) {
+#if defined(__aarch64__)
+    const float64x2_t av = (float64x2_t)a, bv = (float64x2_t)b;
+    switch (pred & 15) {
+    case 0: return (rc_v4u)vceqq_f64(av, bv);
+    case 1: return (rc_v4u)vcltq_f64(av, bv);
+    case 2: return (rc_v4u)vcleq_f64(av, bv);
+    case 3: return (rc_v4u)~(vceqq_f64(av, av) & vceqq_f64(bv, bv));
+    case 4: return (rc_v4u)~vceqq_f64(av, bv);
+    case 5: return (rc_v4u)~vcltq_f64(av, bv);
+    case 6: return (rc_v4u)~vcleq_f64(av, bv);
+    case 7: return (rc_v4u)(vceqq_f64(av, av) & vceqq_f64(bv, bv));
+    case 9: return (rc_v4u)~vcgeq_f64(av, bv);
+    case 10: return (rc_v4u)~vcgtq_f64(av, bv);
+    case 11: return (rc_v4u){0, 0, 0, 0};
+    case 13: return (rc_v4u)vcgeq_f64(av, bv);
+    case 14: return (rc_v4u)vcgtq_f64(av, bv);
+    case 15: return (rc_v4u){~0u, ~0u, ~0u, ~0u};
+    default: break;
+    }
+#endif
+    const rc_v2d ad = rc_v16_as_d(a), bd = rc_v16_as_d(b);
+    return rc_v16_from_u64((rc_v2u64){rc_fcompare(ad[0], bd[0], pred) ? ~0ull : 0,
+                                      rc_fcompare(ad[1], bd[1], pred) ? ~0ull : 0});
+}
+static inline rc_v4u rc_v16_cmpss(rc_v4u a, rc_v4u b, int pred) {
+    const rc_v4u c = rc_v16_cmpps(a, b, pred);
+    return (rc_v4u){c[0], a[1], a[2], a[3]};
+}
+static inline rc_v4u rc_v16_cmpsd(rc_v4u a, rc_v4u b, int pred) {
+    const rc_v2u64 c = rc_v16_as_u64(rc_v16_cmppd(a, b, pred));
+    return rc_v16_from_u64((rc_v2u64){c[0], rc_v16_as_u64(a)[1]});
 }
 
 /* roundss/roundps (the interpreter's round_mode): the mode from imm, or mxcsr with imm bit 2. */
