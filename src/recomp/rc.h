@@ -222,7 +222,12 @@ static inline void rc_st_stack(uint64_t address, int size, uint64_t value) {
 }
 /* Outlined cold slow paths for unaligned atomic-ordered loads/stores so aligned fast paths stay
  * compact per translation unit without introducing new external symbols. */
-static __attribute__((noinline, cold, unused)) uint64_t rc_ld_unaligned(uint64_t address, int size) {
+#if defined(__aarch64__) && defined(__clang__)
+#define RC_PRESERVE_ALL __attribute__((preserve_all))
+#else
+#define RC_PRESERVE_ALL
+#endif
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned(uint64_t address, int size) {
 #if defined(__aarch64__)
     uint64_t v = 0;
     memcpy(&v, (const void *)(uintptr_t)address, (size_t)size);
@@ -237,7 +242,7 @@ static __attribute__((noinline, cold, unused)) uint64_t rc_ld_unaligned(uint64_t
     }
 #endif
 }
-static __attribute__((noinline, cold, unused)) void rc_st_unaligned(uint64_t address, int size, uint64_t value) {
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned(uint64_t address, int size, uint64_t value) {
 #if defined(__aarch64__)
     bb_fence_store();
 #endif
@@ -247,6 +252,28 @@ static __attribute__((noinline, cold, unused)) void rc_st_unaligned(uint64_t add
     case 4: { uint32_t v = (uint32_t)value; memcpy((void *)(uintptr_t)address, &v, 4); break; }
     default: memcpy((void *)(uintptr_t)address, &value, 8); break;
     }
+}
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_v16_st_unaligned(uint64_t address, uint64_t lo, uint64_t hi) {
+#if defined(__aarch64__)
+    bb_fence_store();
+#endif
+    memcpy((void *)(uintptr_t)address, &lo, 8);
+    memcpy((void *)(uintptr_t)(address + 8), &hi, 8);
+}
+/* Non-volatile pure loads for compile-time constant .rodata / ro_got offsets (no "memory" clobber)
+ * so LLVM can CSE, hoist, and reorder them across stores and barriers. */
+static inline uint64_t rc_ld_ro_const(uint64_t address, int size) {
+#if defined(__aarch64__)
+    uint64_t v = 0;
+    switch (size) {
+    case 1: __asm__("ldrb %w0, [%1]" : "=r"(v) : "r"(address)); return v;
+    case 2: __asm__("ldrh %w0, [%1]" : "=r"(v) : "r"(address)); return v;
+    case 4: __asm__("ldr %w0, [%1]" : "=r"(v) : "r"(address)); return v;
+    default: __asm__("ldr %0, [%1]" : "=r"(v) : "r"(address)); return v;
+    }
+#else
+    return rc_ld_ro(address, size);
+#endif
 }
 /* bb_load/bb_store with outlined cold unaligned slow paths: ldapr* with RCPC, else ldar*. */
 static inline uint64_t rc_ld_tso(uint64_t address, int size) {
@@ -387,6 +414,17 @@ static inline BbVec rc_vld(uint64_t address, int size) {
 static inline void rc_vst(uint64_t address, int size, BbVec v) {
     if (size == 4) { rc_st_tso(address, 4, v.d[0]); return; }
     if (size == 8) { rc_st_tso(address, 8, v.q[0]); return; }
+#if defined(__aarch64__)
+    if (size == 16) {
+        if (__builtin_expect(!(address & 7), 1)) {
+            __atomic_store_n((uint64_t *)(uintptr_t)address, v.q[0], __ATOMIC_RELEASE);
+            __atomic_store_n((uint64_t *)(uintptr_t)(address + 8), v.q[1], __ATOMIC_RELEASE);
+            return;
+        }
+        rc_v16_st_unaligned(address, v.q[0], v.q[1]);
+        return;
+    }
+#endif
     bb_fence_store();
     memcpy((void *)(uintptr_t)address, v.b, (size_t)size);
 }
@@ -460,6 +498,17 @@ static inline rc_v4u rc_v16_ld_plain(uint64_t address, int size) {
     rc_v4u v; memcpy(&v, (const void *)(uintptr_t)address, 16); return v;
 }
 static inline rc_v4u rc_v16_ld_ro(uint64_t address, int size) { return rc_v16_ld_plain(address, size); }
+static inline rc_v4u rc_v16_ld_ro_const(uint64_t address, int size) {
+#if defined(__aarch64__)
+    rc_v4u v;
+    if (size == 4) { __asm__("ldr %s0, [%1]" : "=w"(v) : "r"(address)); return v; }
+    if (size == 8) { __asm__("ldr %d0, [%1]" : "=w"(v) : "r"(address)); return v; }
+    __asm__("ldr %q0, [%1]" : "=w"(v) : "r"(address));
+    return v;
+#else
+    return rc_v16_ld_ro(address, size);
+#endif
+}
 static inline rc_v4u rc_v16_ld_live(uint64_t address, int size) {
     if (size == 4) return (rc_v4u){*(const volatile rc_u32_u *)(uintptr_t)address, 0, 0, 0};
     if (size == 8) return rc_v16_from_u64((rc_v2u64){*(const volatile rc_u64_u *)(uintptr_t)address, 0});
@@ -478,8 +527,22 @@ static inline void rc_v16_st_plain(uint64_t address, int size, rc_v4u v) {
 static inline void rc_v16_st(uint64_t address, int size, rc_v4u v) {
     if (size == 4) { rc_st_tso(address, 4, v[0]); return; }
     if (size == 8) { rc_st_tso(address, 8, rc_v16_as_u64(v)[0]); return; }
+#if defined(__aarch64__)
+    if (__builtin_expect(!(address & 7), 1)) {
+        const rc_v2u64 q = rc_v16_as_u64(v);
+        __atomic_store_n((uint64_t *)(uintptr_t)address, q[0], __ATOMIC_RELEASE);
+        __atomic_store_n((uint64_t *)(uintptr_t)(address + 8), q[1], __ATOMIC_RELEASE);
+        return;
+    }
+    {
+        const rc_v2u64 q = rc_v16_as_u64(v);
+        rc_v16_st_unaligned(address, q[0], q[1]);
+        return;
+    }
+#else
     bb_fence_store();
     memcpy((void *)(uintptr_t)address, &v, 16);
+#endif
 }
 static inline void rc_v16_st_st(uint64_t address, int size, rc_v4u v) {
     if (size == 4) { rc_st_tso(address, 4, v[0]); return; }
