@@ -227,40 +227,83 @@ static inline void rc_st_stack(uint64_t address, int size, uint64_t value) {
 #else
 #define RC_PRESERVE_ALL
 #endif
-static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned(uint64_t address, int size) {
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned_2(uint64_t address) {
 #if defined(__aarch64__)
     uint64_t v;
-    switch (size) {
-    case 1: __asm__ volatile("ldrb %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
-    case 2: __asm__ volatile("ldrh %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
-    case 4: __asm__ volatile("ldr %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
-    default: __asm__ volatile("ldr %0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
-    }
+    __asm__ volatile("ldrh %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory");
+    return v;
 #else
-    switch (size) {
-    case 1: return *(const uint8_t *)(uintptr_t)address;
-    case 2: { uint16_t v; memcpy(&v, (const void *)(uintptr_t)address, 2); return v; }
-    case 4: { uint32_t v; memcpy(&v, (const void *)(uintptr_t)address, 4); return v; }
-    default: { uint64_t v; memcpy(&v, (const void *)(uintptr_t)address, 8); return v; }
-    }
+    uint16_t v; memcpy(&v, (const void *)(uintptr_t)address, 2); return v;
 #endif
 }
-static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned(uint64_t address, int size, uint64_t value) {
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned_4(uint64_t address) {
 #if defined(__aarch64__)
-    switch (size) {
-    case 1: __asm__ volatile("dmb ish\n\tstrb %w0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
-    case 2: __asm__ volatile("dmb ish\n\tstrh %w0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
-    case 4: __asm__ volatile("dmb ish\n\tstr %w0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
-    default: __asm__ volatile("dmb ish\n\tstr %0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
-    }
+    uint64_t v;
+    __asm__ volatile("ldr %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory");
+    return v;
 #else
-    switch (size) {
-    case 1: *(uint8_t *)(uintptr_t)address = (uint8_t)value; break;
-    case 2: { uint16_t v = (uint16_t)value; memcpy((void *)(uintptr_t)address, &v, 2); break; }
-    case 4: { uint32_t v = (uint32_t)value; memcpy((void *)(uintptr_t)address, &v, 4); break; }
-    default: memcpy((void *)(uintptr_t)address, &value, 8); break;
-    }
+    uint32_t v; memcpy(&v, (const void *)(uintptr_t)address, 4); return v;
 #endif
+}
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned_8(uint64_t address) {
+#if defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("ldr %0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory");
+    return v;
+#else
+    uint64_t v; memcpy(&v, (const void *)(uintptr_t)address, 8); return v;
+#endif
+}
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned_2(uint64_t address, uint64_t value) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ish\n\tstrh %w0, [%1]" :: "r"(value), "r"(address) : "memory");
+#else
+    uint16_t v = (uint16_t)value; memcpy((void *)(uintptr_t)address, &v, 2);
+#endif
+}
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned_4(uint64_t address, uint64_t value) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ish\n\tstr %w0, [%1]" :: "r"(value), "r"(address) : "memory");
+#else
+    uint32_t v = (uint32_t)value; memcpy((void *)(uintptr_t)address, &v, 4);
+#endif
+}
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned_8(uint64_t address, uint64_t value) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ish\n\tstr %0, [%1]" :: "r"(value), "r"(address) : "memory");
+#else
+    memcpy((void *)(uintptr_t)address, &value, 8);
+#endif
+}
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned(uint64_t address, int size) {
+    switch (size) {
+    case 1: {
+#if defined(__aarch64__)
+        uint64_t v;
+        __asm__ volatile("ldrb %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory");
+        return v;
+#else
+        return *(const uint8_t *)(uintptr_t)address;
+#endif
+    }
+    case 2: return rc_ld_unaligned_2(address);
+    case 4: return rc_ld_unaligned_4(address);
+    default: return rc_ld_unaligned_8(address);
+    }
+}
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned(uint64_t address, int size, uint64_t value) {
+    switch (size) {
+    case 1:
+#if defined(__aarch64__)
+        __asm__ volatile("dmb ish\n\tstrb %w0, [%1]" :: "r"(value), "r"(address) : "memory");
+#else
+        *(uint8_t *)(uintptr_t)address = (uint8_t)value;
+#endif
+        break;
+    case 2: rc_st_unaligned_2(address, value); break;
+    case 4: rc_st_unaligned_4(address, value); break;
+    default: rc_st_unaligned_8(address, value); break;
+    }
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_v16_st_unaligned(uint64_t address, uint64_t lo, uint64_t hi) {
 #if defined(__aarch64__)
@@ -287,30 +330,38 @@ static inline uint64_t rc_ld_ro_const(uint64_t address, int size) {
 /* bb_load/bb_store with outlined cold unaligned slow paths: ldapr* with RCPC, else ldar*. */
 static inline uint64_t rc_ld_tso(uint64_t address, int size) {
 #if defined(__aarch64__)
+    if (size == 1) return __atomic_load_n((const uint8_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!(address & (uint64_t)(size - 1)), 1)) {
         switch (size) {
-        case 1: return __atomic_load_n((const uint8_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
         case 2: return __atomic_load_n((const uint16_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
         case 4: return __atomic_load_n((const uint32_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
         default: return __atomic_load_n((const uint64_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
         }
     }
-    return rc_ld_unaligned(address, size);
+    switch (size) {
+    case 2: return rc_ld_unaligned_2(address);
+    case 4: return rc_ld_unaligned_4(address);
+    default: return rc_ld_unaligned_8(address);
+    }
 #else
     return bb_load(address, size);
 #endif
 }
 static inline void rc_st_tso(uint64_t address, int size, uint64_t value) {
 #if defined(__aarch64__)
+    if (size == 1) { __atomic_store_n((uint8_t *)(uintptr_t)address, (uint8_t)value, __ATOMIC_RELEASE); return; }
     if (__builtin_expect(!(address & (uint64_t)(size - 1)), 1)) {
         switch (size) {
-        case 1: __atomic_store_n((uint8_t *)(uintptr_t)address, (uint8_t)value, __ATOMIC_RELEASE); return;
         case 2: __atomic_store_n((uint16_t *)(uintptr_t)address, (uint16_t)value, __ATOMIC_RELEASE); return;
         case 4: __atomic_store_n((uint32_t *)(uintptr_t)address, (uint32_t)value, __ATOMIC_RELEASE); return;
         default: __atomic_store_n((uint64_t *)(uintptr_t)address, value, __ATOMIC_RELEASE); return;
         }
     }
-    rc_st_unaligned(address, size, value);
+    switch (size) {
+    case 2: rc_st_unaligned_2(address, value); return;
+    case 4: rc_st_unaligned_4(address, value); return;
+    default: rc_st_unaligned_8(address, value); return;
+    }
 #else
     bb_store(address, size, value);
 #endif
@@ -484,10 +535,66 @@ static inline rc_v4u rc_v16_unpack(const BbVec *src) {
     memcpy(&v, src->b, 16);
     return v;
 }
+static inline rc_v4u rc_v16_unpack_hi(const BbVec *src) {
+    rc_v4u v;
+    memcpy(&v, src->b + 16, 16);
+    return v;
+}
 static inline void rc_v16_pack_zero(BbVec *dst, rc_v4u v) {
     memcpy(dst->b, &v, 16);
     dst->q[2] = 0;
     dst->q[3] = 0;
+}
+static inline void rc_v16_pack_lohi(BbVec *dst, rc_v4u lo, rc_v4u hi) {
+    memcpy(dst->b, &lo, 16);
+    memcpy(dst->b + 16, &hi, 16);
+}
+static inline void rc_v32_ld_plain_into(uint64_t address, rc_v4u *lo, rc_v4u *hi) {
+    memcpy(lo, (const void *)(uintptr_t)address, 16);
+    memcpy(hi, (const void *)(uintptr_t)(address + 16), 16);
+}
+static inline void rc_v32_ld_ro_into(uint64_t address, rc_v4u *lo, rc_v4u *hi) {
+    rc_v32_ld_plain_into(address, lo, hi);
+}
+static inline void rc_v32_ld_ro_const_into(uint64_t address, rc_v4u *lo, rc_v4u *hi) {
+#if defined(__aarch64__)
+    rc_v4u a, b;
+    __asm__("ldp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(address));
+    *lo = a;
+    *hi = b;
+#else
+    rc_v32_ld_plain_into(address, lo, hi);
+#endif
+}
+static inline void rc_v32_ld_into(uint64_t address, rc_v4u *lo, rc_v4u *hi) {
+    rc_v4u a, b;
+    memcpy(&a, (const void *)(uintptr_t)address, 16);
+    memcpy(&b, (const void *)(uintptr_t)(address + 16), 16);
+    bb_fence_load();
+    *lo = a;
+    *hi = b;
+}
+static inline void rc_v32_st_plain(uint64_t address, rc_v4u lo, rc_v4u hi) {
+    memcpy((void *)(uintptr_t)address, &lo, 16);
+    memcpy((void *)(uintptr_t)(address + 16), &hi, 16);
+}
+static inline void rc_v32_st(uint64_t address, rc_v4u lo, rc_v4u hi) {
+    bb_fence_store();
+    memcpy((void *)(uintptr_t)address, &lo, 16);
+    memcpy((void *)(uintptr_t)(address + 16), &hi, 16);
+}
+static inline void rc_v32_st_st(uint64_t address, rc_v4u lo, rc_v4u hi) {
+    rc_fence_stst();
+    memcpy((void *)(uintptr_t)address, &lo, 16);
+    memcpy((void *)(uintptr_t)(address + 16), &hi, 16);
+}
+static inline rc_v4u rc_v16_blendps(rc_v4u a, rc_v4u b, int imm) {
+    return (rc_v4u){(imm & 1) ? b[0] : a[0], (imm & 2) ? b[1] : a[1],
+                    (imm & 4) ? b[2] : a[2], (imm & 8) ? b[3] : a[3]};
+}
+static inline rc_v4u rc_v16_blendpd(rc_v4u a, rc_v4u b, int imm) {
+    const rc_v2u64 aq = rc_v16_as_u64(a), bq = rc_v16_as_u64(b);
+    return rc_v16_from_u64((rc_v2u64){(imm & 1) ? bq[0] : aq[0], (imm & 2) ? bq[1] : aq[1]});
 }
 static inline BbVec rc_v16_to_vec(rc_v4u v) {
     BbVec r;
@@ -961,8 +1068,22 @@ static inline rc_v4u rc_v16_sqrtpd(rc_v4u a) {
 }
 static inline rc_v4u rc_v16_sqrtss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] = __builtin_sqrtf(rc_v16_as_f(b)[0]); return rc_v16_from_f(r); }
 static inline rc_v4u rc_v16_sqrtsd(rc_v4u a, rc_v4u b) { rc_v2d r = rc_v16_as_d(a); r[0] = __builtin_sqrt(rc_v16_as_d(b)[0]); return rc_v16_from_d(r); }
-static inline rc_v4u rc_v16_rcpps(rc_v4u a) { const rc_v4f x = rc_v16_as_f(a); return rc_v16_from_f((rc_v4f){1.0f / x[0], 1.0f / x[1], 1.0f / x[2], 1.0f / x[3]}); }
-static inline rc_v4u rc_v16_rsqrtps(rc_v4u a) { const rc_v4f x = rc_v16_as_f(rc_v16_sqrtps(a)); return rc_v16_from_f((rc_v4f){1.0f / x[0], 1.0f / x[1], 1.0f / x[2], 1.0f / x[3]}); }
+static inline rc_v4u rc_v16_rcpps(rc_v4u a) {
+#if defined(__aarch64__)
+    return (rc_v4u)vdivq_f32(vdupq_n_f32(1.0f), (float32x4_t)a);
+#else
+    const rc_v4f x = rc_v16_as_f(a);
+    return rc_v16_from_f((rc_v4f){1.0f / x[0], 1.0f / x[1], 1.0f / x[2], 1.0f / x[3]});
+#endif
+}
+static inline rc_v4u rc_v16_rsqrtps(rc_v4u a) {
+#if defined(__aarch64__)
+    return (rc_v4u)vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32((float32x4_t)a));
+#else
+    const rc_v4f x = rc_v16_as_f(rc_v16_sqrtps(a));
+    return rc_v16_from_f((rc_v4f){1.0f / x[0], 1.0f / x[1], 1.0f / x[2], 1.0f / x[3]});
+#endif
+}
 static inline rc_v4u rc_v16_rcpss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] = 1.0f / rc_v16_as_f(b)[0]; return rc_v16_from_f(r); }
 static inline rc_v4u rc_v16_rsqrtss(rc_v4u a, rc_v4u b) { rc_v4f r = rc_v16_as_f(a); r[0] = 1.0f / __builtin_sqrtf(rc_v16_as_f(b)[0]); return rc_v16_from_f(r); }
 static inline float rc_v16_fadd_s(float a, float b) {
