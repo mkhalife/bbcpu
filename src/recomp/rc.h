@@ -1022,6 +1022,80 @@ static inline uint32_t rc_v16_pmovmskb(rc_v4u v) {
 #endif
 }
 
+/* Clang vector comparisons yield an all-ones or all-zero lane. */
+#define RC_INT_MINMAX(suffix, type) \
+    static inline rc_v4u rc_v16_pmin##suffix(rc_v4u a, rc_v4u b) { \
+        return (rc_v4u)__builtin_elementwise_min((type)a, (type)b); \
+    } \
+    static inline rc_v4u rc_v16_pmax##suffix(rc_v4u a, rc_v4u b) { \
+        return (rc_v4u)__builtin_elementwise_max((type)a, (type)b); \
+    }
+RC_INT_MINMAX(sb, rc_v16i8)
+RC_INT_MINMAX(ub, rc_v16u8)
+RC_INT_MINMAX(sw, rc_v8i16)
+RC_INT_MINMAX(uw, rc_v8u16)
+RC_INT_MINMAX(sd, rc_v4i)
+RC_INT_MINMAX(ud, rc_v4u)
+RC_INT_MINMAX(sq, rc_v2i64)
+RC_INT_MINMAX(uq, rc_v2u64)
+#undef RC_INT_MINMAX
+
+static inline rc_v4u rc_v16_pcmpgtb(rc_v4u a, rc_v4u b) { return (rc_v4u)((rc_v16i8)a > (rc_v16i8)b); }
+static inline rc_v4u rc_v16_pcmpgtw(rc_v4u a, rc_v4u b) { return (rc_v4u)((rc_v8i16)a > (rc_v8i16)b); }
+static inline rc_v4u rc_v16_pcmpgtd(rc_v4u a, rc_v4u b) { return (rc_v4u)((rc_v4i)a > (rc_v4i)b); }
+static inline rc_v4u rc_v16_pcmpgtq(rc_v4u a, rc_v4u b) { return (rc_v4u)((rc_v2i64)a > (rc_v2i64)b); }
+
+#if defined(__aarch64__)
+#define RC_ZIP(suffix, type, bits) \
+    static inline rc_v4u rc_v16_punpckl##suffix(rc_v4u a, rc_v4u b) { \
+        return (rc_v4u)vzip1q_u##bits((type)a, (type)b); \
+    } \
+    static inline rc_v4u rc_v16_punpckh##suffix(rc_v4u a, rc_v4u b) { \
+        return (rc_v4u)vzip2q_u##bits((type)a, (type)b); \
+    }
+#else
+#define RC_ZIP(suffix, type, bits) \
+    static inline rc_v4u rc_v16_zip##suffix(rc_v4u a, rc_v4u b, int start) { \
+        type x = (type)a, y = (type)b, z; \
+        for (int i = 0; i < 64 / bits; ++i) { z[2*i] = x[start+i]; z[2*i+1] = y[start+i]; } \
+        return (rc_v4u)z; \
+    } \
+    static inline rc_v4u rc_v16_punpckl##suffix(rc_v4u a, rc_v4u b) { return rc_v16_zip##suffix(a, b, 0); } \
+    static inline rc_v4u rc_v16_punpckh##suffix(rc_v4u a, rc_v4u b) { return rc_v16_zip##suffix(a, b, 64 / bits); }
+#endif
+RC_ZIP(bw, rc_v16u8, 8)
+RC_ZIP(wd, rc_v8u16, 16)
+RC_ZIP(dq, rc_v4u, 32)
+RC_ZIP(qdq, rc_v2u64, 64)
+#undef RC_ZIP
+
+static inline uint64_t rc_v16_test(uint64_t flags, rc_v4u a, rc_v4u b, uint64_t mask) {
+    const rc_v2u64 x = rc_v16_as_u64(a & b), y = rc_v16_as_u64(~a & b);
+    return (flags & ~(uint64_t)F_ARITH) | (((x[0] | x[1]) & mask) ? 0 : F_ZF) |
+           (((y[0] | y[1]) & mask) ? 0 : F_CF);
+}
+
+static inline rc_v4u rc_v16_haddps(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    return (rc_v4u)vpaddq_f32((float32x4_t)a, (float32x4_t)b);
+#else
+    const rc_v4f x = rc_v16_as_f(a), y = rc_v16_as_f(b);
+    return rc_v16_from_f((rc_v4f){x[0]+x[1], x[2]+x[3], y[0]+y[1], y[2]+y[3]});
+#endif
+}
+static inline rc_v4u rc_v16_haddpd(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    return (rc_v4u)vpaddq_f64((float64x2_t)a, (float64x2_t)b);
+#else
+    const rc_v2d x = rc_v16_as_d(a), y = rc_v16_as_d(b);
+    return rc_v16_from_d((rc_v2d){x[0]+x[1], y[0]+y[1]});
+#endif
+}
+static inline rc_v4u rc_v16_hsubps(rc_v4u a, rc_v4u b) {
+    return rc_v16_subps(__builtin_shufflevector(a, b, 0, 2, 4, 6),
+                        __builtin_shufflevector(a, b, 1, 3, 5, 7));
+}
+
 static inline rc_v4u rc_v16_paddd(rc_v4u a, rc_v4u b) { return a + b; }
 static inline rc_v4u rc_v16_psubd(rc_v4u a, rc_v4u b) { return a - b; }
 static inline rc_v4u rc_v16_paddq(rc_v4u a, rc_v4u b) { return rc_v16_from_u64(rc_v16_as_u64(a) + rc_v16_as_u64(b)); }
@@ -1105,6 +1179,16 @@ static inline double rc_v16_fadd_d(double a, double b) {
 #endif
 }
 static inline rc_v4u rc_v16_dpps(rc_v4u a, rc_v4u b, int imm) {
+#if defined(__aarch64__)
+    const uint32x4_t bits = {1, 2, 4, 8};
+    const uint32x4_t src = vtstq_u32(vdupq_n_u32((unsigned)imm >> 4), bits);
+    const uint32x4_t dst = vtstq_u32(vdupq_n_u32((unsigned)imm), bits);
+    /* Suppress masked NaNs and 0 * infinity before multiplication. */
+    const float32x4_t p = (float32x4_t)rc_v16_mulps((rc_v4u)vandq_u32(a, src),
+                                                     (rc_v4u)vandq_u32(b, src));
+    const float32x4_t pairs = vpaddq_f32(p, p);
+    return (rc_v4u)vandq_u32(vreinterpretq_u32_f32(vpaddq_f32(pairs, pairs)), dst);
+#else
     const rc_v4f p = rc_v16_as_f(rc_v16_mulps(a, b));
     const float p0 = (imm & 0x10) ? p[0] : 0.0f;
     const float p1 = (imm & 0x20) ? p[1] : 0.0f;
@@ -1113,6 +1197,7 @@ static inline rc_v4u rc_v16_dpps(rc_v4u a, rc_v4u b, int imm) {
     const float sum = rc_v16_fadd_s(rc_v16_fadd_s(p0, p1), rc_v16_fadd_s(p2, p3));
     return rc_v16_from_f((rc_v4f){(imm & 1) ? sum : 0.0f, (imm & 2) ? sum : 0.0f,
                                   (imm & 4) ? sum : 0.0f, (imm & 8) ? sum : 0.0f});
+#endif
 }
 static inline rc_v4u rc_v16_dppd(rc_v4u a, rc_v4u b, int imm) {
     const rc_v2d p = rc_v16_as_d(rc_v16_mulpd(a, b));
