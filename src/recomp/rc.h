@@ -229,10 +229,13 @@ static inline void rc_st_stack(uint64_t address, int size, uint64_t value) {
 #endif
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned(uint64_t address, int size) {
 #if defined(__aarch64__)
-    uint64_t v = 0;
-    memcpy(&v, (const void *)(uintptr_t)address, (size_t)size);
-    bb_fence_load();
-    return v;
+    uint64_t v;
+    switch (size) {
+    case 1: __asm__ volatile("ldrb %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
+    case 2: __asm__ volatile("ldrh %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
+    case 4: __asm__ volatile("ldr %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
+    default: __asm__ volatile("ldr %0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory"); return v;
+    }
 #else
     switch (size) {
     case 1: return *(const uint8_t *)(uintptr_t)address;
@@ -244,14 +247,20 @@ static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_un
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned(uint64_t address, int size, uint64_t value) {
 #if defined(__aarch64__)
-    bb_fence_store();
-#endif
+    switch (size) {
+    case 1: __asm__ volatile("dmb ish\n\tstrb %w0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
+    case 2: __asm__ volatile("dmb ish\n\tstrh %w0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
+    case 4: __asm__ volatile("dmb ish\n\tstr %w0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
+    default: __asm__ volatile("dmb ish\n\tstr %0, [%1]" :: "r"(value), "r"(address) : "memory"); break;
+    }
+#else
     switch (size) {
     case 1: *(uint8_t *)(uintptr_t)address = (uint8_t)value; break;
     case 2: { uint16_t v = (uint16_t)value; memcpy((void *)(uintptr_t)address, &v, 2); break; }
     case 4: { uint32_t v = (uint32_t)value; memcpy((void *)(uintptr_t)address, &v, 4); break; }
     default: memcpy((void *)(uintptr_t)address, &value, 8); break;
     }
+#endif
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_v16_st_unaligned(uint64_t address, uint64_t lo, uint64_t hi) {
 #if defined(__aarch64__)
@@ -663,6 +672,181 @@ static inline rc_v4u rc_v16_shufps(rc_v4u a, rc_v4u b, int imm) {
 }
 static inline rc_v4u rc_v16_pshufd(rc_v4u a, int imm) {
     return (rc_v4u){a[imm & 3], a[(imm >> 2) & 3], a[(imm >> 4) & 3], a[(imm >> 6) & 3]};
+}
+static inline rc_v4u rc_v16_pshufb(rc_v4u a, rc_v4u b) {
+#if defined(__aarch64__)
+    return (rc_v4u)vqtbl1q_u8((uint8x16_t)a, vandq_u8((uint8x16_t)b, vdupq_n_u8(0x8f)));
+#else
+    const rc_v16u8 ab = rc_v16_as_u8(a), bb = rc_v16_as_u8(b);
+    rc_v16u8 r;
+    for (int i = 0; i < 16; ++i) r[i] = (bb[i] & 0x80) ? 0 : ab[bb[i] & 15];
+    return rc_v16_from_u8(r);
+#endif
+}
+static inline rc_v4u rc_v16_palignr(rc_v4u a, rc_v4u b, int imm) {
+    const unsigned n = (unsigned)imm & 0xffu;
+    if (n == 0) return b;
+    if (n == 16) return a;
+    if (n >= 32) return rc_v16_zero();
+#if defined(__aarch64__)
+    const uint8x16_t lo = (uint8x16_t)b, hi = (uint8x16_t)a, z = vdupq_n_u8(0);
+    switch (n) {
+    case 1: return (rc_v4u)vextq_u8(lo, hi, 1);
+    case 2: return (rc_v4u)vextq_u8(lo, hi, 2);
+    case 3: return (rc_v4u)vextq_u8(lo, hi, 3);
+    case 4: return (rc_v4u)vextq_u8(lo, hi, 4);
+    case 5: return (rc_v4u)vextq_u8(lo, hi, 5);
+    case 6: return (rc_v4u)vextq_u8(lo, hi, 6);
+    case 7: return (rc_v4u)vextq_u8(lo, hi, 7);
+    case 8: return (rc_v4u)vextq_u8(lo, hi, 8);
+    case 9: return (rc_v4u)vextq_u8(lo, hi, 9);
+    case 10: return (rc_v4u)vextq_u8(lo, hi, 10);
+    case 11: return (rc_v4u)vextq_u8(lo, hi, 11);
+    case 12: return (rc_v4u)vextq_u8(lo, hi, 12);
+    case 13: return (rc_v4u)vextq_u8(lo, hi, 13);
+    case 14: return (rc_v4u)vextq_u8(lo, hi, 14);
+    case 15: return (rc_v4u)vextq_u8(lo, hi, 15);
+    case 17: return (rc_v4u)vextq_u8(hi, z, 1);
+    case 18: return (rc_v4u)vextq_u8(hi, z, 2);
+    case 19: return (rc_v4u)vextq_u8(hi, z, 3);
+    case 20: return (rc_v4u)vextq_u8(hi, z, 4);
+    case 21: return (rc_v4u)vextq_u8(hi, z, 5);
+    case 22: return (rc_v4u)vextq_u8(hi, z, 6);
+    case 23: return (rc_v4u)vextq_u8(hi, z, 7);
+    case 24: return (rc_v4u)vextq_u8(hi, z, 8);
+    case 25: return (rc_v4u)vextq_u8(hi, z, 9);
+    case 26: return (rc_v4u)vextq_u8(hi, z, 10);
+    case 27: return (rc_v4u)vextq_u8(hi, z, 11);
+    case 28: return (rc_v4u)vextq_u8(hi, z, 12);
+    case 29: return (rc_v4u)vextq_u8(hi, z, 13);
+    case 30: return (rc_v4u)vextq_u8(hi, z, 14);
+    case 31: return (rc_v4u)vextq_u8(hi, z, 15);
+    default: return rc_v16_zero();
+    }
+#else
+    const rc_v16u8 ab = rc_v16_as_u8(a), bb = rc_v16_as_u8(b);
+    uint8_t cat[32];
+    memcpy(cat, &bb, 16);
+    memcpy(cat + 16, &ab, 16);
+    rc_v16u8 r;
+    for (unsigned i = 0; i < 16; ++i) r[i] = (i + n < 32) ? cat[i + n] : 0;
+    return rc_v16_from_u8(r);
+#endif
+}
+static inline rc_v4u rc_v16_psrld_imm(rc_v4u a, int imm) {
+    const unsigned n = (unsigned)imm & 0xffu;
+    if (n == 0) return a;
+    if (n >= 32) return rc_v16_zero();
+    return a >> (rc_v4u){n, n, n, n};
+}
+static inline rc_v4u rc_v16_pslld_imm(rc_v4u a, int imm) {
+    const unsigned n = (unsigned)imm & 0xffu;
+    if (n == 0) return a;
+    if (n >= 32) return rc_v16_zero();
+    return a << (rc_v4u){n, n, n, n};
+}
+static inline rc_v4u rc_v16_psrad_imm(rc_v4u a, int imm) {
+    const unsigned n = (unsigned)imm & 0xffu;
+    if (n == 0) return a;
+    const int32_t s = (int32_t)(n > 31 ? 31 : n);
+    return rc_v16_from_i32(rc_v16_as_i32(a) >> (rc_v4i){s, s, s, s});
+}
+static inline rc_v4u rc_v16_pslldq_imm(rc_v4u a, int imm) {
+    const unsigned n = (unsigned)imm & 0xffu;
+    if (n == 0) return a;
+    if (n >= 16) return rc_v16_zero();
+#if defined(__aarch64__)
+    const uint8x16_t v = (uint8x16_t)a, z = vdupq_n_u8(0);
+    switch (n) {
+    case 1: return (rc_v4u)vextq_u8(z, v, 15);
+    case 2: return (rc_v4u)vextq_u8(z, v, 14);
+    case 3: return (rc_v4u)vextq_u8(z, v, 13);
+    case 4: return (rc_v4u)vextq_u8(z, v, 12);
+    case 5: return (rc_v4u)vextq_u8(z, v, 11);
+    case 6: return (rc_v4u)vextq_u8(z, v, 10);
+    case 7: return (rc_v4u)vextq_u8(z, v, 9);
+    case 8: return (rc_v4u)vextq_u8(z, v, 8);
+    case 9: return (rc_v4u)vextq_u8(z, v, 7);
+    case 10: return (rc_v4u)vextq_u8(z, v, 6);
+    case 11: return (rc_v4u)vextq_u8(z, v, 5);
+    case 12: return (rc_v4u)vextq_u8(z, v, 4);
+    case 13: return (rc_v4u)vextq_u8(z, v, 3);
+    case 14: return (rc_v4u)vextq_u8(z, v, 2);
+    case 15: return (rc_v4u)vextq_u8(z, v, 1);
+    default: return rc_v16_zero();
+    }
+#else
+    const rc_v16u8 ab = rc_v16_as_u8(a);
+    rc_v16u8 r;
+    for (unsigned i = 0; i < 16; ++i) r[i] = (i >= n) ? ab[i - n] : 0;
+    return rc_v16_from_u8(r);
+#endif
+}
+static inline rc_v4u rc_v16_psrldq_imm(rc_v4u a, int imm) {
+    const unsigned n = (unsigned)imm & 0xffu;
+    if (n == 0) return a;
+    if (n >= 16) return rc_v16_zero();
+#if defined(__aarch64__)
+    const uint8x16_t v = (uint8x16_t)a, z = vdupq_n_u8(0);
+    switch (n) {
+    case 1: return (rc_v4u)vextq_u8(v, z, 1);
+    case 2: return (rc_v4u)vextq_u8(v, z, 2);
+    case 3: return (rc_v4u)vextq_u8(v, z, 3);
+    case 4: return (rc_v4u)vextq_u8(v, z, 4);
+    case 5: return (rc_v4u)vextq_u8(v, z, 5);
+    case 6: return (rc_v4u)vextq_u8(v, z, 6);
+    case 7: return (rc_v4u)vextq_u8(v, z, 7);
+    case 8: return (rc_v4u)vextq_u8(v, z, 8);
+    case 9: return (rc_v4u)vextq_u8(v, z, 9);
+    case 10: return (rc_v4u)vextq_u8(v, z, 10);
+    case 11: return (rc_v4u)vextq_u8(v, z, 11);
+    case 12: return (rc_v4u)vextq_u8(v, z, 12);
+    case 13: return (rc_v4u)vextq_u8(v, z, 13);
+    case 14: return (rc_v4u)vextq_u8(v, z, 14);
+    case 15: return (rc_v4u)vextq_u8(v, z, 15);
+    default: return rc_v16_zero();
+    }
+#else
+    const rc_v16u8 ab = rc_v16_as_u8(a);
+    rc_v16u8 r;
+    for (unsigned i = 0; i < 16; ++i) r[i] = (i + n < 16) ? ab[i + n] : 0;
+    return rc_v16_from_u8(r);
+#endif
+}
+static inline rc_v4u rc_v16_cvtdq2ps(rc_v4u a) {
+#if defined(__aarch64__)
+    return (rc_v4u)vcvtq_f32_s32((int32x4_t)a);
+#else
+    const rc_v4i x = rc_v16_as_i32(a);
+    return rc_v16_from_f((rc_v4f){(float)x[0], (float)x[1], (float)x[2], (float)x[3]});
+#endif
+}
+static inline rc_v4u rc_v16_cvttps2dq(rc_v4u a) {
+#if defined(__aarch64__)
+    const float32x4_t af = (float32x4_t)a;
+    const uint32x4_t ok = vandq_u32(vcgeq_f32(af, vdupq_n_f32(-2147483648.0f)),
+                                    vcltq_f32(af, vdupq_n_f32(2147483648.0f)));
+    return (rc_v4u)vbslq_s32(ok, vcvtq_s32_f32(af), vdupq_n_s32(INT32_MIN));
+#else
+    const rc_v4f af = rc_v16_as_f(a);
+    rc_v4i r;
+    for (int i = 0; i < 4; ++i) {
+        const float x = af[i];
+        r[i] = (x >= -2147483648.0f && x < 2147483648.0f) ? (int32_t)x : INT32_MIN;
+    }
+    return rc_v16_from_i32(r);
+#endif
+}
+static inline rc_v4u rc_v16_insertps(rc_v4u dst, rc_v4u src, int imm8, int is_mem) {
+    const int src_sel = is_mem ? 0 : ((imm8 >> 6) & 3);
+    const int dst_sel = (imm8 >> 4) & 3;
+    rc_v4u r = dst;
+    r[dst_sel] = src[src_sel];
+    if (imm8 & 1) r[0] = 0;
+    if (imm8 & 2) r[1] = 0;
+    if (imm8 & 4) r[2] = 0;
+    if (imm8 & 8) r[3] = 0;
+    return r;
 }
 static inline rc_v4u rc_v16_shufpd(rc_v4u a, rc_v4u b, int imm) {
     const rc_v2u64 aq = rc_v16_as_u64(a), bq = rc_v16_as_u64(b);
