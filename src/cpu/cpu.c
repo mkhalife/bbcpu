@@ -335,15 +335,28 @@ static uint64_t default_stack_rsp(BbCpu *cpu) {
     return (uint64_t)(uintptr_t)(stack + GUEST_STACK - 64);
 }
 
-static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args, uint64_t rsp) {
+static uint64_t run_call_ext(BbCpu *cpu, uintptr_t fn, int n_gpr, const uint64_t *gpr,
+                             int n_stack, const uint64_t *stack_args, uint64_t rsp) {
     static const int arg_regs[6] = {RDI, RSI, RDX, RCX, R8, R9};
-    if (__builtin_expect(count > 6, 0)) {
-        fputs("bbcpu: more than 6 arguments to a guest call\n", stderr);
+    if (__builtin_expect(n_gpr < 0 || n_gpr > 6, 0)) {
+        fputs("bbcpu: invalid GPR argument count for guest call\n", stderr);
         abort();
     }
-    for (int i = 0; i < count; ++i) cpu->r[arg_regs[i]] = args[i];
+    if (__builtin_expect(n_stack < 0, 0)) {
+        fputs("bbcpu: negative stack argument count for guest call\n", stderr);
+        abort();
+    }
+    for (int i = 0; i < n_gpr; ++i) cpu->r[arg_regs[i]] = gpr[i];
     const uint64_t stop = SENTINEL(cpu->depth);
     rsp &= ~UINT64_C(15);
+    if (n_stack > 0) {
+        const uint64_t padded = (uint64_t)((n_stack + 1) & ~1);
+        rsp -= padded * 8;
+        for (int i = 0; i < n_stack; ++i)
+            *(volatile bb_u64_u *)(uintptr_t)(rsp + (uint64_t)i * 8) = stack_args[i];
+        if (n_stack & 1)
+            *(volatile bb_u64_u *)(uintptr_t)(rsp + (uint64_t)n_stack * 8) = 0;
+    }
     rsp -= 8;
     *(volatile bb_u64_u *)(uintptr_t)rsp = stop; /* the return address: rsp % 16 == 8 at entry */
     cpu->r[RSP] = rsp;
@@ -354,6 +367,10 @@ static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *ar
     }
     bbcpu_run(cpu, stop);
     return cpu->r[RAX];
+}
+
+static uint64_t run_call(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args, uint64_t rsp) {
+    return run_call_ext(cpu, fn, count, args, 0, NULL, rsp);
 }
 
 /* Nested calls (a guest -> host call calling back into the guest) keep the outer state. */
@@ -401,6 +418,31 @@ uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t 
 
 uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
     return bbcpu_call_abi_cpu(NULL, fn, count, args);
+}
+
+uint64_t bbcpu_call_abi_ext(BbCpu *cpu, uintptr_t fn,
+                            int n_gpr, const uint64_t *gpr,
+                            int n_stack, const uint64_t *stack_args,
+                            uint64_t *out_rdx) {
+    if (__builtin_expect(!cpu, 0)) cpu = current_cpu();
+    if (__builtin_expect(!bbcpu_is_guest_code(fn), 0)) {
+        fprintf(stderr, "bbcpu: call of %p, not guest code\n", (void *)fn);
+        abort();
+    }
+    BbCpuSavedAbi saved;
+    uint64_t rsp;
+    if (cpu->depth == 0) {
+        rsp = default_stack_rsp(cpu);
+    } else {
+        save_cpu_abi(&saved, cpu);
+        rsp = cpu->r[RSP] - RED_ZONE - 64;
+    }
+    ++cpu->depth;
+    const uint64_t result = run_call_ext(cpu, fn, n_gpr, gpr, n_stack, stack_args, rsp);
+    --cpu->depth;
+    if (out_rdx) *out_rdx = cpu->r[RDX];
+    if (cpu->depth) restore_cpu_abi(cpu, &saved);
+    return result;
 }
 
 void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][16], uint64_t out_gpr[2],

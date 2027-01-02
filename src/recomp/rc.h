@@ -229,6 +229,13 @@ static inline void rc_st_stack(uint64_t address, int size, uint64_t value) {
 #endif
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned_2(uint64_t address) {
 #if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__ARM_ARCH_8_4__)
+    if (__builtin_expect((address & 15u) <= 14u, 1)) {
+        uint64_t v;
+        __asm__ volatile("ldaprh %w0, [%1]" : "=r"(v) : "r"(address) : "memory");
+        return v;
+    }
+#endif
     uint64_t v;
     __asm__ volatile("ldrh %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory");
     return v;
@@ -238,6 +245,13 @@ static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_un
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned_4(uint64_t address) {
 #if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__ARM_ARCH_8_4__)
+    if (__builtin_expect((address & 15u) <= 12u, 1)) {
+        uint64_t v;
+        __asm__ volatile("ldapr %w0, [%1]" : "=r"(v) : "r"(address) : "memory");
+        return v;
+    }
+#endif
     uint64_t v;
     __asm__ volatile("ldr %w0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory");
     return v;
@@ -247,6 +261,13 @@ static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_un
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_unaligned_8(uint64_t address) {
 #if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__ARM_ARCH_8_4__)
+    if (__builtin_expect((address & 15u) <= 8u, 1)) {
+        uint64_t v;
+        __asm__ volatile("ldapr %0, [%1]" : "=r"(v) : "r"(address) : "memory");
+        return v;
+    }
+#endif
     uint64_t v;
     __asm__ volatile("ldr %0, [%1]\n\tdmb ishld" : "=r"(v) : "r"(address) : "memory");
     return v;
@@ -256,6 +277,12 @@ static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL uint64_t rc_ld_un
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned_2(uint64_t address, uint64_t value) {
 #if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__ARM_ARCH_8_4__)
+    if (__builtin_expect((address & 15u) <= 14u, 1)) {
+        __asm__ volatile("stlrh %w0, [%1]" :: "r"(value), "r"(address) : "memory");
+        return;
+    }
+#endif
     __asm__ volatile("dmb ish\n\tstrh %w0, [%1]" :: "r"(value), "r"(address) : "memory");
 #else
     uint16_t v = (uint16_t)value; memcpy((void *)(uintptr_t)address, &v, 2);
@@ -263,6 +290,12 @@ static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unalig
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned_4(uint64_t address, uint64_t value) {
 #if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__ARM_ARCH_8_4__)
+    if (__builtin_expect((address & 15u) <= 12u, 1)) {
+        __asm__ volatile("stlr %w0, [%1]" :: "r"(value), "r"(address) : "memory");
+        return;
+    }
+#endif
     __asm__ volatile("dmb ish\n\tstr %w0, [%1]" :: "r"(value), "r"(address) : "memory");
 #else
     uint32_t v = (uint32_t)value; memcpy((void *)(uintptr_t)address, &v, 4);
@@ -270,6 +303,12 @@ static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unalig
 }
 static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL void rc_st_unaligned_8(uint64_t address, uint64_t value) {
 #if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__ARM_ARCH_8_4__)
+    if (__builtin_expect((address & 15u) <= 8u, 1)) {
+        __asm__ volatile("stlr %0, [%1]" :: "r"(value), "r"(address) : "memory");
+        return;
+    }
+#endif
     __asm__ volatile("dmb ish\n\tstr %0, [%1]" :: "r"(value), "r"(address) : "memory");
 #else
     memcpy((void *)(uintptr_t)address, &value, 8);
@@ -378,9 +417,70 @@ static inline void rc_fence_stst(void) {
 #endif
 }
 
+/* Cold unaligned compare-and-exchange fallback for ARM64: avoids SIGBUS on unaligned
+ * CAS instructions without adding external symbol dependencies. Uses aligned 8-byte CAS
+ * within a single 8-byte word, aligned 16-byte ldaxp/stlxp within a single 16-byte granule,
+ * and traps on 16-byte-granule-crossing split locks (unsupported lock-free on ARM64). */
+#if defined(__aarch64__)
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL int
+rc_cas_unaligned(uint64_t address, int size, uint64_t expected, uint64_t desired, uint64_t *seen) {
+    const uint64_t m = rc_mask(size);
+    expected &= m;
+    desired &= m;
+    const unsigned off = (unsigned)(address & 7u);
+    if (__builtin_expect(off + (unsigned)size <= 8u, 1)) {
+        uint64_t *p = (uint64_t *)(uintptr_t)(address & ~UINT64_C(7));
+        const unsigned sh = off * 8u;
+        const uint64_t sm = m << sh;
+        uint64_t cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+        for (;;) {
+            const uint64_t val = (cur & sm) >> sh;
+            *seen = val;
+            if (val != expected) return 0;
+            const uint64_t next = (cur & ~sm) | (desired << sh);
+            if (__atomic_compare_exchange_n(p, &cur, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                return 1;
+        }
+    }
+    const unsigned off16 = (unsigned)(address & 15u);
+    if (__builtin_expect(off16 + (unsigned)size <= 16u, 1)) {
+        uint64_t *p = (uint64_t *)(uintptr_t)(address & ~UINT64_C(15));
+        const unsigned sh = off16 * 8u;
+        const unsigned rsh = 64u - sh;
+        const uint64_t lo_mask = m << sh;
+        const uint64_t hi_mask = m >> rsh;
+        for (;;) {
+            uint64_t lo, hi;
+            uint32_t st;
+            __asm__ volatile("ldaxp %0, %1, [%2]" : "=r"(lo), "=r"(hi) : "r"(p) : "memory");
+            const uint64_t val = ((lo >> sh) | (hi << rsh)) & m;
+            if (val != expected) {
+                __asm__ volatile("clrex" ::: "memory");
+                *seen = val;
+                return 0;
+            }
+            const uint64_t nlo = (lo & ~lo_mask) | ((desired << sh) & lo_mask);
+            const uint64_t nhi = (hi & ~hi_mask) | ((desired >> rsh) & hi_mask);
+            __asm__ volatile("stlxp %w0, %1, %2, [%3]"
+                             : "=&r"(st) : "r"(nlo), "r"(nhi), "r"(p) : "memory");
+            if (!st) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                *seen = val;
+                return 1;
+            }
+        }
+    }
+    __builtin_trap();
+}
+#endif
+
 /* One atomic compare-and-exchange (lock prefixes; the interpreter's atomic_cas): *seen gets the
  * value the operation found. */
 static inline int rc_cas(uint64_t address, int size, uint64_t expected, uint64_t desired, uint64_t *seen) {
+#if defined(__aarch64__)
+    if (size != 1 && __builtin_expect((address & (uint64_t)(size - 1)) != 0, 0))
+        return rc_cas_unaligned(address, size, expected, desired, seen);
+#endif
     int ok;
     switch (size) {
     case 1: { uint8_t e = (uint8_t)expected; ok = __atomic_compare_exchange_n((uint8_t *)address, &e, (uint8_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *seen = e; break; }
@@ -630,10 +730,27 @@ static inline rc_v4u rc_v16_ld_live(uint64_t address, int size) {
     if (size == 8) return rc_v16_from_u64((rc_v2u64){*(const volatile rc_u64_u *)(uintptr_t)address, 0});
     rc_v4u v; memcpy(&v, (const void *)(uintptr_t)address, 16); return v;
 }
+static __attribute__((noinline, cold, unused)) RC_PRESERVE_ALL rc_v4u rc_v16_ld_unaligned(uint64_t address) {
+    rc_v4u v;
+    memcpy(&v, (const void *)(uintptr_t)address, 16);
+#if defined(__aarch64__)
+    bb_fence_load();
+#endif
+    return v;
+}
 static inline rc_v4u rc_v16_ld(uint64_t address, int size) {
     if (size == 4) return (rc_v4u){(uint32_t)rc_ld_tso(address, 4), 0, 0, 0};
     if (size == 8) return rc_v16_from_u64((rc_v2u64){rc_ld_tso(address, 8), 0});
+#if defined(__aarch64__)
+    if (__builtin_expect(!(address & 7), 1)) {
+        const uint64_t lo = __atomic_load_n((const uint64_t *)(uintptr_t)address, __ATOMIC_ACQUIRE);
+        const uint64_t hi = __atomic_load_n((const uint64_t *)(uintptr_t)(address + 8), __ATOMIC_ACQUIRE);
+        return rc_v16_from_u64((rc_v2u64){lo, hi});
+    }
+    return rc_v16_ld_unaligned(address);
+#else
     rc_v4u v; memcpy(&v, (const void *)(uintptr_t)address, 16); bb_fence_load(); return v;
+#endif
 }
 static inline void rc_v16_st_plain(uint64_t address, int size, rc_v4u v) {
     if (size == 4) { uint32_t x = v[0]; memcpy((void *)(uintptr_t)address, &x, 4); return; }

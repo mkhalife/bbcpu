@@ -42,6 +42,14 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
  * without bouncing through bbcpu_run when eligible. Behaves identically when depth == 0. */
 uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args);
 uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args);
+/* Extended ABI-boundary call supporting arbitrary guest stack arguments (n_stack >= 0).
+ * Loads n_gpr (0..6) into SysV arg GPRs (RDI, RSI, RDX, RCX, R8, R9), pushes n_stack quadwords
+ * with 8-byte padding when n_stack is odd so rsp % 16 == 8 after pushing the return sentinel
+ * (stack_args[0] at [rsp + 8]), optionally stores RDX into *out_rdx, and returns RAX. */
+uint64_t bbcpu_call_abi_ext(BbCpu *cpu, uintptr_t fn,
+                            int n_gpr, const uint64_t *gpr,
+                            int n_stack, const uint64_t *stack_args,
+                            uint64_t *out_rdx);
 /* Like bbcpu_call with SysV integer arguments (rdi rsi rdx rcx r8 r9) and vector ones (xmm0-7);
  * rax, rdx and xmm0, xmm1 back. */
 void bbcpu_call_full(uintptr_t fn, const uint64_t gpr[6], const uint8_t xmm[8][16], uint64_t out_gpr[2],
@@ -161,6 +169,14 @@ static inline uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *a
 }
 static inline uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
     (void)cpu; (void)fn; (void)count; (void)args; return 0;
+}
+static inline uint64_t bbcpu_call_abi_ext(BbCpu *cpu, uintptr_t fn,
+                                          int n_gpr, const uint64_t *gpr,
+                                          int n_stack, const uint64_t *stack_args,
+                                          uint64_t *out_rdx) {
+    (void)cpu; (void)fn; (void)n_gpr; (void)gpr; (void)n_stack; (void)stack_args;
+    if (out_rdx) *out_rdx = 0;
+    return 0;
 }
 static inline void bbcpu_set_thread_pointer(uintptr_t tcb) { (void)tcb; }
 static inline void bbcpu_set_thread_label(const char *name) { (void)name; }

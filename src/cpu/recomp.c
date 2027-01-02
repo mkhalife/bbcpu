@@ -108,9 +108,7 @@ static __attribute__((noinline)) RcFn lookup_recomp_cpu_slow(BbCpu *cpu, uint64_
 static inline __attribute__((always_inline)) RcFn lookup_recomp_cpu(BbCpu *cpu, uint64_t address) {
     BbRecompSet *sets = cpu->recomp_cache;
     if (__builtin_expect(sets != NULL && address != 0, 1)) {
-        /* Relaxed load avoids stlr->ldar StoreLoad stalls on the hot hit path;
-         * lookup_recomp_cpu_slow synchronizes with acquire ordering on mismatch or miss. */
-        const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
+        const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
         if (__builtin_expect(cpu->recomp_epoch == epoch, 1)) {
             const BbRecompSet *set = &sets[recomp_set_index(address)];
             if (__builtin_expect(set->way[0].address == address, 1)) return set->way[0].fn;
@@ -466,6 +464,7 @@ static void run_translated(BbCpu *cpu, uint64_t slot) {
         if (!frames) abort();
     }
     const volatile uint32_t depth = frame_depth++;
+    const volatile int saved_cpu_depth = cpu->depth;
     count_batched(&translated_runs, &pending_runs);
     note_target(cpu, cpu->rip);
     if (depth + 1 > __atomic_load_n(&deepest_frame, __ATOMIC_RELAXED)) __atomic_store_n(&deepest_frame, depth + 1, __ATOMIC_RELAXED);
@@ -474,6 +473,7 @@ static void run_translated(BbCpu *cpu, uint64_t slot) {
     bb_store(slot, 8, stop);
     if (_setjmp(frames[depth].jump) == 0) bbcpu_run(cpu, stop);
     frame_depth = depth;
+    cpu->depth = saved_cpu_depth;
 }
 
 /* BB_RECOMP_TARGETS=1 also counts the instructions generated code leaves to the interpreter
@@ -607,7 +607,7 @@ static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
     cpu->r[RSP] = rsp;
     *(volatile bb_u64_u *)(uintptr_t)rsp = next;
     BbRecompSet *sets = cpu->recomp_cache;
-    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
+    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
     const uint32_t pend = cpu->recomp_pending;
     if (__builtin_expect(sets != NULL && cpu->recomp_epoch == epoch && target != 0 &&
                              pend < 4095u, 1)) {
@@ -634,7 +634,7 @@ static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
 static void rc_tail(BbCpu *cpu) {
     const uint64_t target = cpu->rip;
     BbRecompSet *sets = cpu->recomp_cache;
-    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
+    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
     const uint32_t pend = cpu->recomp_pending;
     if (__builtin_expect(sets != NULL && cpu->recomp_epoch == epoch && target != 0 &&
                              pend < 4095u, 1)) {
