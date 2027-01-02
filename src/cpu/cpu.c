@@ -222,6 +222,23 @@ static BbCpu *current_cpu(void) {
     return cpu;
 }
 
+/* The state current_cpu made for this thread, freed: a thread that ran guest code calls this last.
+ * The indirect branch cache alone is 1 MiB, which adds up where guests start threads as they
+ * run. Watched threads (BB_JIT_WATCH) keep theirs: another thread reads the records. Clears the
+ * pthread destructor slot and frees recomp_cache before freeing cpu so pthread teardown cannot
+ * use-after-free cpu. */
+void bbcpu_thread_exit(void) {
+    BbCpu *cpu = tls_cpu;
+    bbcpu_recomp_thread_exit();
+    if (!cpu || cpu->watch) return;
+    pthread_once(&cpu_cleanup_once, init_cpu_cleanup);
+    pthread_setspecific(cpu_cleanup_key, NULL);
+    bbcpu_recomp_cache_free(cpu);
+    tls_cpu = NULL;
+    free(cpu->jit_cache);
+    free(cpu);
+}
+
 BbCpu *bbcpu_current_cpu_if_any(void) { return tls_cpu; }
 
 uint64_t bbcpu_guest_rip(void) { return tls_cpu ? tls_cpu->rip : 0; }

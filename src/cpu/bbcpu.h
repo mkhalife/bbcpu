@@ -93,6 +93,8 @@ size_t bbcpu_recomp_functions(void);
 /* Like bbcpu_call on a new guest stack [stack, stack + size) (thread entry, game entry). */
 uint64_t bbcpu_call_on_stack(uintptr_t fn, int count, const uint64_t *args, void *stack,
                              size_t size);
+/* Frees this thread's guest CPU state; it must not run guest code afterwards. */
+void bbcpu_thread_exit(void);
 /* The guest thread pointer (TCB, the guest's fs base) of this thread. */
 void bbcpu_set_thread_pointer(uintptr_t tcb);
 /* Optional diagnostic label for the calling thread. */
@@ -180,6 +182,7 @@ static inline uint64_t bbcpu_call_abi_ext(BbCpu *cpu, uintptr_t fn,
 }
 static inline void bbcpu_set_thread_pointer(uintptr_t tcb) { (void)tcb; }
 static inline void bbcpu_set_thread_label(const char *name) { (void)name; }
+static inline void bbcpu_thread_exit(void) {}
 static inline void bbcpu_get_fp_control(uint32_t *mxcsr, uint16_t *fcw) { *mxcsr = 0x1f80; *fcw = 0x37f; }
 static inline void bbcpu_set_fp_control(uint32_t mxcsr, uint16_t fcw) { (void)mxcsr; (void)fcw; }
 static inline void bbcpu_watch_write(uintptr_t address, size_t size) { (void)address; (void)size; }

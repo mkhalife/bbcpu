@@ -387,6 +387,12 @@ typedef struct { jmp_buf jump; uint64_t back; } Frame; /* _setjmp: no signal mas
 static _Thread_local Frame *frames;
 static _Thread_local uint32_t frame_depth, frame_capacity;
 
+void bbcpu_recomp_thread_exit(void) {
+    free(frames);
+    frames = NULL;
+    frame_depth = frame_capacity = 0;
+}
+
 /* Statistics for the report: calls into the translator, longjmps to an outer frame, deepest. */
 static uint64_t translated_runs, frame_jumps, deepest_frame, recomp_image_base, host_calls;
 /* Adds to a shared counter in batches of 4096 per thread, as bbcpu_recomp_counted does: every

@@ -31,6 +31,10 @@ Each guest thread is a host thread. Give it its guest thread pointer with
 `bbcpu_set_thread_pointer` before it runs guest code. A new thread starts with its creator's
 floating-point control words.
 
+When a guest thread ends, call `bbcpu_thread_exit` on it after its last guest code: it frees the
+thread's CPU state, of which the indirect branch cache alone is 1 MiB. The stack given to
+`bbcpu_call_on_stack` stays the host's to free.
+
 ## Calling host functions
 
 Integer arguments arrive in rdi, rsi, rdx, rcx, r8 and r9, then from the stack, and vector ones in

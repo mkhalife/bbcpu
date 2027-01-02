@@ -272,6 +272,8 @@ BbCpu *bbcpu_current_cpu_if_any(void);
 void bbcpu_recomp_cache_invalidate(void);
 /* Frees a thread's per-thread recompiled lookup cache (recomp.c). */
 void bbcpu_recomp_cache_free(BbCpu *cpu);
+/* Frees this thread's translator frame stack (recomp.c, called by bbcpu_thread_exit). */
+void bbcpu_recomp_thread_exit(void);
 /* Direct dispatch for host -> guest calls when target is recompiled, native-rc, or an import stub.
  * Expects cpu->r[arg_regs], cpu->r[RSP] pointing at the sentinel return address, and cpu->rip == fn.
  * Returns 1 if dispatched (cpu->rip holds the return destination), 0 to fall back to bbcpu_run. */
