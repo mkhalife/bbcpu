@@ -24,7 +24,7 @@ static Recomp *table;
 static uint64_t table_mask;
 static int table_shift;
 int bbcpu_recomp_count;
-uint64_t bbcpu_recomp_calls;
+_Alignas(128) uint64_t bbcpu_recomp_calls;
 
 static uint64_t slot_of(uint64_t address) { return (address * 0x9e3779b97f4a7c15ull) >> table_shift; }
 
@@ -41,8 +41,13 @@ struct BbRecompSet {
 };
 _Static_assert(sizeof(BbRecompSet) == 32, "2-way set must be 32 bytes (no cache-line straddle)");
 /* Bumped with release ordering whenever the dispatch table or exclusion state changes; starts at
- * 1 so freshly zeroed caches (recomp_epoch 0) always sync on first use. */
-static uint64_t table_epoch = 1;
+ * 1 so freshly zeroed caches (recomp_epoch 0) always sync on first use. Padded to a full 128 B
+ * cache line so adjacent globals never false-share with hit-path reads. */
+static _Alignas(128) struct {
+    uint64_t v;
+    uint8_t pad[120];
+} table_epoch_line = {1, {0}};
+#define table_epoch (table_epoch_line.v)
 
 static inline uint32_t recomp_set_index(uint64_t address) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
@@ -108,7 +113,11 @@ static __attribute__((noinline)) RcFn lookup_recomp_cpu_slow(BbCpu *cpu, uint64_
 static inline __attribute__((always_inline)) RcFn lookup_recomp_cpu(BbCpu *cpu, uint64_t address) {
     BbRecompSet *sets = cpu->recomp_cache;
     if (__builtin_expect(sets != NULL && address != 0, 1)) {
-        const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
+        /* Relaxed load is sound on the hit path: cpu->recomp_cache is thread-private and only
+         * populated after an acquire load of that exact epoch in lookup_recomp_cpu_slow, so
+         * cpu->recomp_epoch == epoch guarantees prior table writes happened-before. Any mismatch
+         * enters lookup_recomp_cpu_slow with acquire ordering. */
+        const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
         if (__builtin_expect(cpu->recomp_epoch == epoch, 1)) {
             const BbRecompSet *set = &sets[recomp_set_index(address)];
             if (__builtin_expect(set->way[0].address == address, 1)) return set->way[0].fn;
@@ -613,7 +622,8 @@ static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
     cpu->r[RSP] = rsp;
     *(volatile bb_u64_u *)(uintptr_t)rsp = next;
     BbRecompSet *sets = cpu->recomp_cache;
-    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
+    /* Relaxed on the thread-private L1 hit path; see lookup_recomp_cpu(). */
+    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
     const uint32_t pend = cpu->recomp_pending;
     if (__builtin_expect(sets != NULL && cpu->recomp_epoch == epoch && target != 0 &&
                              pend < 4095u, 1)) {
@@ -640,7 +650,8 @@ static void rc_call(BbCpu *cpu, uint64_t target, uint64_t next) {
 static void rc_tail(BbCpu *cpu) {
     const uint64_t target = cpu->rip;
     BbRecompSet *sets = cpu->recomp_cache;
-    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_ACQUIRE);
+    /* Relaxed on the thread-private L1 hit path; see lookup_recomp_cpu(). */
+    const uint64_t epoch = __atomic_load_n(&table_epoch, __ATOMIC_RELAXED);
     const uint32_t pend = cpu->recomp_pending;
     if (__builtin_expect(sets != NULL && cpu->recomp_epoch == epoch && target != 0 &&
                              pend < 4095u, 1)) {
